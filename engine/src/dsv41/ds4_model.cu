@@ -1494,7 +1494,9 @@ struct Model::Impl {
     };
     std::vector<uint8_t*> ram_slots, ram_chunks;
     std::vector<size_t> ram_chunk_bytes;
-    bool ram_pinned = false;   // the slots are pinned memory (the prompt path DMAs them from where they lie)
+    std::vector<char> ram_chunk_pinned;   // partial DS4_COPY_PIN (e.g., Windows WDDM ~50% RAM pin cap)
+    std::vector<char> ram_slot_pinned;    // ram_part slot -> pinned for direct prompt DMA
+    bool ram_pinned = false;   // all slots are pinned memory (the prompt path DMAs them from where they lie)
     bool ln_zc = false;        // the stream lane pulls the CPU lane's copied experts in place (zc_pin)
     // the one-GPU decode path (one_gpu_path, at load): the copies pulled in place (DS4_STREAM_ZC), a verify window's
     // experts streamed (DS4_STREAM_WIN), streamed experts kept in a GGUF's recent slots (DS4_LAND), the wait for the
@@ -2067,7 +2069,9 @@ struct Model::Impl {
             if (t.joinable()) t.join();
         if (ram_th.joinable()) ram_th.join();
         for (size_t i = 0; i < ram_chunks.size(); ++i) {
-            if (ram_pinned || (i < zc_chunk.size() && zc_chunk[i] == 1)) (void) cudaHostUnregister(ram_chunks[i]);
+            if (ram_pinned || (i < ram_chunk_pinned.size() && ram_chunk_pinned[i] != 0) ||
+                (i < zc_chunk.size() && zc_chunk[i] == 1))
+                (void) cudaHostUnregister(ram_chunks[i]);
             os::anon_free(ram_chunks[i], ram_chunk_bytes[i]);
         }
         for (size_t di = 0; di < prof_pool.size(); ++di) {
@@ -4827,7 +4831,11 @@ struct Model::Impl {
                 }
             }
         }
-        if (in_ram && ram_pinned && store_blob == nullptr) {   // (DMA'd from where it lies)
+        const bool slot_pin =
+            ram_pinned || (copy_mode && NH == 1 && !l.ram.empty() && l.ram[(size_t) e] >= 0 &&
+                           (size_t) l.ram[(size_t) e] < ram_slot_pinned.size() &&
+                           ram_slot_pinned[(size_t) l.ram[(size_t) e]] != 0);
+        if (in_ram && slot_pin && store_blob == nullptr) {   // (DMA'd from where it lies)
             const uint8_t* p = copy_mode ? ram_part[(size_t) l.ram[(size_t) e]][0]
                                          : ram_slots[(size_t) l.ram[(size_t) e]];
             for (int r = 0; r < 3; ++r)
@@ -5228,6 +5236,7 @@ struct Model::Impl {
                 // the busy experts (DS4_FAT_ROWS=N: those of N rows or more): their weights decoded to FP16 once and
                 // multiplied by the library's GEMM - the tiles decode an expert's weights again for every 64 of its rows
                 std::vector<int> fat;
+                int fat_rest = max_rows;
                 if (sa.lay.fmt == gg::kFmtMXFP4 && !gg::mx_experts(sa.lay) && D % 256 == 0 && FF % 256 == 0 &&
                     gg::expert_type(sa.lay, 1) == gg::expert_type(sa.lay, 0) &&
                     gg::iq::f16_rows_ok(gg::expert_type(sa.lay, 0)) && gg::iq::f16_rows_ok(gg::expert_type(sa.lay, 2)) &&
@@ -5238,10 +5247,13 @@ struct Model::Impl {
                         if (r >= fat_rows()) fat.push_back(i);
                         else rest = std::max(rest, r);
                     }
-                    if (!fat.empty()) {
-                        sa.skip_ge = fat_rows();
-                        sa.max_rows = rest;
-                    }
+                    if (!fat.empty()) fat_rest = rest;
+                }
+                const bool fat_gu = !fat.empty() && gg::expert_type(sa.lay, 0) != gg::kTypeQ1_0;
+                const bool fat_dn = !fat.empty();
+                if (fat_gu) {
+                    sa.skip_ge = fat_rows();
+                    sa.max_rows = fat_rest;
                 }
                 EkMark ek{};
                 const bool ekp = prof_chunk;
@@ -5261,16 +5273,24 @@ struct Model::Impl {
                 }
                 if (sa.lay.fmt == gg::kFmtMXFP4) {
                     gg::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st);
-                    for (const int i : fat)
-                        if (!fat_gate_up(c, sa, sa.wbase + (size_t) (i - i0) * stride, b[i], b[i + 1] - b[i], a, D, FF,
-                                         d.st, err))
-                            return false;
+                    if (fat_gu) {
+                        for (const int i : fat)
+                            if (!fat_gate_up(c, sa, sa.wbase + (size_t) (i - i0) * stride, b[i], b[i + 1] - b[i], a, D,
+                                             FF, d.st, err))
+                                return false;
+                    }
                     if (ekp) cudaEventRecord(ek.e1, d.st);
+                    if (fat_dn && !fat_gu) {
+                        sa.skip_ge = fat_rows();
+                        sa.max_rows = fat_rest;
+                    }
                     gg::set_down(sa, c.h16, FF, c.y, D, d.st);
-                    for (const int i : fat)
-                        if (!fat_down(c, sa, sa.wbase + (size_t) (i - i0) * stride, b[i] - a, b[i + 1] - b[i], D, FF,
-                                      d.st, err))
-                            return false;
+                    if (fat_dn) {
+                        for (const int i : fat)
+                            if (!fat_down(c, sa, sa.wbase + (size_t) (i - i0) * stride, b[i] - a, b[i + 1] - b[i], D,
+                                          FF, d.st, err))
+                                return false;
+                    }
                 } else {
                     x3::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st);
                     if (ekp) cudaEventRecord(ek.e1, d.st);
@@ -6380,15 +6400,72 @@ struct Model::Impl {
                              (double) total_copy_bytes / (double) (1ull << 30), (double) pin_lim / (double) (1ull << 30));
             } else {
                 const bool ro = std::getenv("DS4_COPY_PIN_RO") != nullptr && std::atoi(std::getenv("DS4_COPY_PIN_RO")) != 0;
+                const double copy_pin_gb = env_f("DS4_COPY_PIN_GB", 0.0f);
                 const double tr = now_ms();
-                bool ok = true;
-                for (size_t i = 0; i < ram_chunks.size() && ok; ++i)
-                    ok = cudaHostRegister(ram_chunks[i], ram_chunk_bytes[i],
-                                          ro ? cudaHostRegisterReadOnly : cudaHostRegisterPortable) == cudaSuccess;
-                if (ok) {
+                const size_t nc = ram_chunks.size();
+                ram_chunk_pinned.assign(nc, 0);
+                ram_slot_pinned.assign(ram_part.size(), 0);
+                std::vector<size_t> order(nc);
+                for (size_t c = 0; c < nc; ++c) order[c] = c;
+                std::vector<int> chunk_of(ram_part.size(), -1);
+                for (size_t sl = 0; sl < ram_part.size(); ++sl)
+                    for (size_t c = 0; c < nc; ++c)
+                        if (ram_part[sl][0] >= ram_chunks[c] && ram_part[sl][0] < ram_chunks[c] + ram_chunk_bytes[c]) {
+                            chunk_of[sl] = (int) c;
+                            break;
+                        }
+                if (NH == 1) {
+                    std::vector<double> need(nc, 0.0);
+                    for (const Layer& l : L)
+                        for (int e = 0; e < l.n_exp && !l.ram.empty(); ++e)
+                            if (l.ram[(size_t) e] >= 0 && chunk_of[(size_t) l.ram[(size_t) e]] >= 0)
+                                need[(size_t) chunk_of[(size_t) l.ram[(size_t) e]]] +=
+                                    (double) prof[(size_t) l.il * g.n_exp + e];
+                    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                        return need[a] / (double) ram_chunk_bytes[a] > need[b] / (double) ram_chunk_bytes[b];
+                    });
+                }
+                size_t pinned_chunks = 0;
+                double pinned_gb = 0.0;
+                for (size_t k = 0; k < nc; ++k) {
+                    const size_t i = order[k];
+                    const double add_gb = (double) ram_chunk_bytes[i] / 1e9;
+                    if (copy_pin_gb > 0.0 && pinned_gb + add_gb > copy_pin_gb) continue;
+                    if (cudaHostRegister(ram_chunks[i], ram_chunk_bytes[i],
+                                         ro ? cudaHostRegisterReadOnly : cudaHostRegisterPortable) == cudaSuccess) {
+                        ram_chunk_pinned[i] = 1;
+                        ++pinned_chunks;
+                        pinned_gb += add_gb;
+                    } else {
+                        cudaGetLastError();
+                        if (NH != 1) {
+                            for (size_t j = 0; j < nc; ++j)
+                                if (ram_chunk_pinned[j]) {
+                                    (void) cudaHostUnregister(ram_chunks[j]);
+                                    ram_chunk_pinned[j] = 0;
+                                }
+                            pinned_chunks = 0;
+                            pinned_gb = 0.0;
+                            break;
+                        }
+                        break;
+                    }
+                }
+                if (pinned_chunks == nc && nc > 0) {
                     ram_pinned = true;
-                    std::fprintf(stderr, "ds4: the copied experts pinned in %.1f s (%s): the prompt path DMAs them in place\n",
-                                 (now_ms() - tr) / 1000.0, ro ? "read-only" : "read-write");
+                    std::fill(ram_slot_pinned.begin(), ram_slot_pinned.end(), 1);
+                    std::fprintf(stderr, "ds4: the copied experts pinned in %.1f s (%s, %.1f GB): the prompt path DMAs them in place\n",
+                                 (now_ms() - tr) / 1000.0, ro ? "read-only" : "read-write", pinned_gb);
+                } else if (pinned_chunks > 0) {
+                    size_t pinned_slots = 0;
+                    for (size_t sl = 0; sl < ram_part.size(); ++sl)
+                        if (chunk_of[sl] >= 0 && ram_chunk_pinned[(size_t) chunk_of[sl]]) {
+                            ram_slot_pinned[sl] = 1;
+                            ++pinned_slots;
+                        }
+                    std::fprintf(stderr, "ds4: pinned %zu / %zu copied-expert chunks (%.1f GB, %zu slots) in %.1f s (%s): prompt path DMAs pinned layers in place\n",
+                                 pinned_chunks, nc, pinned_gb, pinned_slots, (now_ms() - tr) / 1000.0,
+                                 ro ? "read-only" : "read-write");
                 } else {
                     std::fprintf(stderr, "ds4: pinning the copied experts failed: the prompt path stages them\n");
                 }
@@ -8679,7 +8756,7 @@ struct Model::Impl {
             std::fflush(stderr);
             std::abort();
         }
-        // Finer 32-row blocks for 16-row Q1_0 LUT kernels eliminate tail load imbalance across cores on 1-4 missed experts.
+        // Finer 32-row blocks for Q1_0 LUT eliminate tail load imbalance across cores on 1-4 missed experts.
         const int RB_G = (fm.tg == gg::kTypeQ1_0) ? 32 : 64;
         const int RB_D = (fm.td == gg::kTypeQ1_0) ? 32 : 64;
         const int GB = (FFh + RB_G - 1) / RB_G, DB = (Eh + RB_D - 1) / RB_D;

@@ -1313,7 +1313,237 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_wmma_kernel(const float*
             out[((size_t) t * heads + hb + h) * kFaD + dm] = o[f][i] / dv;
         }
 }
-#endif   // STRATA_USE_HIP
+#elif !defined(STRATA_METAL)
+// CUDA sm_80+ (Ampere/Ada/Hopper/Blackwell) BF16 Tensor Core sparse attention for chunked prefill.
+// Uses native mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 on 16 heads x 16 keys tiles:
+// zero BF16->FP16 conversion (win and unpack32 already hold exact BF16), zero FP16 range loss.
+constexpr int kFaHeads = 16;
+constexpr int kFaKeys = 16;
+constexpr int kFaD = 512;
+constexpr int kFaLd = 520;   // 512 + 8 halves: 16B aligned, avoids 32-bank conflicts
+
+__device__ __forceinline__ void mma_m16n8k16_bf16(
+    float d[4], const uint32_t a[4], const uint32_t b[2], const float c[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
+        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(b[0]), "r"(b[1]),
+          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
+#else
+    (void) d; (void) a; (void) b; (void) c;
+#endif
+}
+
+__global__ void __launch_bounds__(kThreads) sparse_attn_wmma_cuda_kernel(
+    const float* __restrict__ q,
+    const uint16_t* __restrict__ win,
+    const uint8_t* __restrict__ ckv,
+    const int* __restrict__ sel, int sel_stride,
+    AttnRows ar, const float* __restrict__ sink,
+    int heads, float scale, float* __restrict__ out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) uint16_t qs[kFaHeads * kFaLd];
+    __shared__ __align__(16) uint16_t ks[kFaKeys * kFaLd];
+    __shared__ float sc[kFaHeads][kFaKeys];
+    __shared__ float part[8][kFaHeads][kFaKeys];
+    __shared__ __align__(16) uint16_t ps[kFaHeads][kFaKeys];
+    __shared__ const uint8_t* rows[kFaKeys];
+    __shared__ float m_run[kFaHeads], den[kFaHeads], ts[kFaHeads];
+
+    const int tid = (int) threadIdx.x;
+    const int wp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;    // 0..7
+    const int tid4 = lane & 3;    // 0..3
+    const int t = blockIdx.y;
+    const int hb = blockIdx.x * kFaHeads;
+
+    int n_win, n_sel, w0;
+    if (ar.gen) {
+        const long long ta = ar.t0 + t, pa = ar.p0 + ta;
+        const long long first = max((long long) ar.win - ar.p0, ta + 1);
+        w0 = (int) first;
+        n_win = (int) (ar.win + ta - first + 1);
+        n_sel = ar.R > 0 ? (int) min((long long) ar.kcap, (pa + 1) / ar.R) : 0;
+    } else {
+        n_win = ar.nwin[t];
+        n_sel = ar.nsel[t];
+        w0 = ar.win0[t];
+    }
+
+    const uint16_t* wbase = win + (size_t) w0 * kFaD;
+    const int* sl = sel + (size_t) t * sel_stride;
+    const size_t crow = kv_row_bytes(kKvFp4, kFaD);
+
+    // Load 16 heads x 512 dims of Q into shared memory as BF16
+    for (int i = tid; i < kFaHeads * kFaD; i += kThreads) {
+        const int h = i / kFaD, c = i % kFaD;
+        qs[h * kFaLd + c] = f2bf16(q[((size_t) t * heads + hb + h) * kFaD + c]);
+    }
+    if (tid < kFaHeads) {
+        m_run[tid] = -1e30f;
+        den[tid] = 0.0f;
+    }
+
+    float o[8][4];
+#pragma unroll
+    for (int f = 0; f < 8; ++f) {
+        o[f][0] = 0.0f; o[f][1] = 0.0f; o[f][2] = 0.0f; o[f][3] = 0.0f;
+    }
+    __syncthreads();
+
+    const int total = n_win + n_sel;
+    for (int t0 = 0; t0 < total; t0 += kFaKeys) {
+        const int nt = min(kFaKeys, total - t0);
+        if (tid < nt) {
+            const int j = t0 + tid;
+            rows[tid] = j < n_win ? (const uint8_t*) (wbase + (size_t) j * kFaD) : ckv + (size_t) sl[j - n_win] * crow;
+        }
+        __syncthreads();
+
+        // Stage nt BF16 key/value rows directly into ks (zero BF16->FP16 conversion); zero out padding rows >= nt
+        {
+            const int sr = tid >> 4;
+            const int part_i = tid & 15;
+            uint4* dst4 = (uint4*) (ks + sr * kFaLd + part_i * 32);
+            if (sr < nt) {
+                const uint8_t* row = rows[sr];
+                if (t0 + sr < n_win) {
+                    const uint4* src4 = (const uint4*) (row + part_i * 64);
+                    dst4[0] = src4[0];
+                    dst4[1] = src4[1];
+                    dst4[2] = src4[2];
+                    dst4[3] = src4[3];
+                } else {
+                    unpack32(row, part_i, dst4);
+                }
+            } else {
+                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                dst4[0] = z; dst4[1] = z; dst4[2] = z; dst4[3] = z;
+            }
+        }
+        __syncthreads();
+
+        // QK^T: 16 heads x 16 keys split across 8 warps (each warp reduces 64 dims in 4 k=16 steps)
+        {
+            float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            const int k0 = wp * 64;
+#pragma unroll
+            for (int kk = 0; kk < 64; kk += 16) {
+                const int c0 = k0 + kk + tid4 * 2;
+                const int c8 = c0 + 8;
+                uint32_t a[4];
+                a[0] = *(const uint32_t*) (qs + gid * kFaLd + c0);
+                a[1] = *(const uint32_t*) (qs + (gid + 8) * kFaLd + c0);
+                a[2] = *(const uint32_t*) (qs + gid * kFaLd + c8);
+                a[3] = *(const uint32_t*) (qs + (gid + 8) * kFaLd + c8);
+
+                uint32_t b0[2];
+                b0[0] = *(const uint32_t*) (ks + gid * kFaLd + c0);
+                b0[1] = *(const uint32_t*) (ks + gid * kFaLd + c8);
+                mma_m16n8k16_bf16(acc0, a, b0, acc0);
+
+                uint32_t b1[2];
+                b1[0] = *(const uint32_t*) (ks + (gid + 8) * kFaLd + c0);
+                b1[1] = *(const uint32_t*) (ks + (gid + 8) * kFaLd + c8);
+                mma_m16n8k16_bf16(acc1, a, b1, acc1);
+            }
+            part[wp][gid][tid4 * 2]         = acc0[0];
+            part[wp][gid][tid4 * 2 + 1]     = acc0[1];
+            part[wp][gid + 8][tid4 * 2]     = acc0[2];
+            part[wp][gid + 8][tid4 * 2 + 1] = acc0[3];
+            part[wp][gid][8 + tid4 * 2]         = acc1[0];
+            part[wp][gid][8 + tid4 * 2 + 1]     = acc1[1];
+            part[wp][gid + 8][8 + tid4 * 2]     = acc1[2];
+            part[wp][gid + 8][8 + tid4 * 2 + 1] = acc1[3];
+            __syncthreads();
+
+            const int h = tid >> 4, k = tid & 15;
+            float sum = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) sum += part[w][h][k];
+            sc[h][k] = (t0 + k < total) ? sum * scale : -INFINITY;
+        }
+        __syncthreads();
+
+        // Online softmax: 1 warp handles 2 heads (16 lanes per head)
+        {
+            const int h = 2 * wp + (lane >> 4);
+            const int k = lane & 15;
+            float m = sc[h][k];
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+            const float mo = m_run[h];
+            const float mn = fmaxf(mo, m);
+            const float p = (t0 + k < total) ? expf(sc[h][k] - mn) : 0.0f;
+            ps[h][k] = f2bf16(p);
+            float s = p;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+            if (k == 0) {
+                ts[h] = expf(mo - mn);
+                den[h] = den[h] * ts[h] + s;
+                m_run[h] = mn;
+            }
+        }
+        __syncthreads();
+
+        // PV: P (16 heads x 16 keys) x V (16 keys x 64 dims owned by warp wp), 8 x m16n8k16 tiles
+        {
+            const float ts0 = ts[gid];
+            const float ts8 = ts[gid + 8];
+#pragma unroll
+            for (int f = 0; f < 8; ++f) {
+                o[f][0] *= ts0; o[f][1] *= ts0;
+                o[f][2] *= ts8; o[f][3] *= ts8;
+            }
+
+            uint32_t a[4];
+            a[0] = *(const uint32_t*) (&ps[gid][tid4 * 2]);
+            a[1] = *(const uint32_t*) (&ps[gid + 8][tid4 * 2]);
+            a[2] = *(const uint32_t*) (&ps[gid][8 + tid4 * 2]);
+            a[3] = *(const uint32_t*) (&ps[gid + 8][8 + tid4 * 2]);
+
+            const int dim0 = wp * 64;
+            const int k_lo0 = tid4 * 2;
+            const int k_hi0 = k_lo0 + 8;
+#pragma unroll
+            for (int f = 0; f < 8; ++f) {
+                const int dm = dim0 + f * 8 + gid;
+                uint32_t b[2];
+                b[0] = (uint32_t) ks[k_lo0 * kFaLd + dm] | ((uint32_t) ks[(k_lo0 + 1) * kFaLd + dm] << 16);
+                b[1] = (uint32_t) ks[k_hi0 * kFaLd + dm] | ((uint32_t) ks[(k_hi0 + 1) * kFaLd + dm] << 16);
+                mma_m16n8k16_bf16(o[f], a, b, o[f]);
+            }
+        }
+        __syncthreads();
+    }
+
+    const float dv0 = den[gid] + expf(sink[hb + gid] - m_run[gid]);
+    const float dv8 = den[gid + 8] + expf(sink[hb + gid + 8] - m_run[gid + 8]);
+    const float inv0 = 1.0f / dv0;
+    const float inv8 = 1.0f / dv8;
+    const int dim0 = wp * 64;
+    float* out0 = out + ((size_t) t * heads + hb + gid) * kFaD + dim0;
+    float* out8 = out + ((size_t) t * heads + hb + gid + 8) * kFaD + dim0;
+#pragma unroll
+    for (int f = 0; f < 8; ++f) {
+        const int c = f * 8 + tid4 * 2;
+        out0[c]     = o[f][0] * inv0;
+        out0[c + 1] = o[f][1] * inv0;
+        out8[c]     = o[f][2] * inv8;
+        out8[c + 1] = o[f][3] * inv8;
+    }
+#else
+    (void) q; (void) win; (void) ckv; (void) sel; (void) sel_stride;
+    (void) ar; (void) sink; (void) heads; (void) scale; (void) out;
+#endif
+}
+#endif   // STRATA_USE_HIP / CUDA
 
 // the ring's rows are kKvFp8: E4M3 codes, a UE8M0 scale per 32 (decoded: exactly the BF16 values they were made from)
 __global__ void ring_to_ext_kernel(const uint8_t* __restrict__ ring, uint16_t* __restrict__ ext, long long p0, int n,
@@ -2158,7 +2388,19 @@ bool fast_attn_enabled() {
     return strata::ds4::fast_attn_default(env, device_is_gfx12(), false, strata::ds4::defaults_026(), device_is_gfx1100());
 #endif
 #else
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_METAL)
+    static const bool cuda_sm80 = [] {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return false;
+        return prop.major >= 8;
+    }();
+    return cuda_sm80 && !strata::ds4::defaults_026();
+#else
     return strata::ds4::fast_attn_default(env, false, false, strata::ds4::defaults_026());
+#endif
 #endif
 }
 attnsplit::AttnSplitScratch split_scratch(cudaStream_t s, int heads) {
@@ -2575,6 +2817,12 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
     if (fast_attn_enabled() && a.gen != 0 && T >= kFaKeys && heads % kFaHeads == 0) {
         strata_ds4_launch(sparse_attn_wmma_kernel, dim3(heads / kFaHeads, T), kThreads, 0, s, q, win, (const uint8_t*) ckv, sel, sel_stride,
                                                                               a, sink, heads, scale, out);
+        return;
+    }
+#elif !defined(STRATA_METAL)
+    if (fast_attn_enabled() && a.gen != 0 && T >= kFaKeys && heads % kFaHeads == 0) {
+        strata_ds4_launch(sparse_attn_wmma_cuda_kernel, dim3(heads / kFaHeads, T), kThreads, 0, s, q, win, (const uint8_t*) ckv, sel, sel_stride,
+                                                                                   a, sink, heads, scale, out);
         return;
     }
 #endif
