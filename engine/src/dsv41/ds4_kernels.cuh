@@ -298,6 +298,18 @@ void xfer_put(const Xfer& x, unsigned* flag, unsigned seq, unsigned* cnt, cudaSt
 // `s` submitted now (cudaStreamQuery, which does not wait).  Elsewhere nothing.  DS4_WIN_SUBMIT=0: off (A/B tests)
 void win_submit(cudaStream_t s);
 void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s);
+
+/// Dense-writer LoRA: y[t, i] += scale * sum_{k=0..R-1} (dot(A[k, :], x[t, :]) * B_T[k, i]).
+/// A: F32 [R, K] row-major, B_T: F32 [R, D] row-major, x: F32 [T, K], y: F32 [T, D] (in-place add).
+void lora_add(float* y, const float* x, const float* A, const float* B_T,
+              int T, int K, int D, int R, float scale, cudaStream_t s);
+
+/// Direct output-projection adapter (ninfer.direction):
+/// For each token t, using the original y[t, :]:
+///   y[t, i] -= scale * sum_{k=0..R-1} strength[k] * dot(basis_T[k, :], y[t, :]) * basis_T[k, i].
+/// basis_T: F32 [R, D] row-major, strength: F32 [R], y: F32 [T, D] (in-place).
+void dir_project(float* y, const float* basis_T, const float* strength,
+                 int T, int D, int R, float scale, cudaStream_t s);
 /// Waits (one thread) until flags[i * stride] >= seq for i < n (a pipelined chunk's readers have taken a buffer);
 /// set_flag: *flag = v after a system fence (a reader's acknowledgement).
 void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s);

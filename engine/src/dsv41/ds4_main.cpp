@@ -114,7 +114,7 @@ std::vector<int> parse_ids(const std::string& s) {
 
 void usage() {
     std::fprintf(stderr,
-                 "strata-dsv41 (--model FILE.gguf|DIR [--engram PATH] [--engram-meta PATH] [--dspark FILE.gguf|on|off|none|auto] [--mmproj FILE.gguf] | --pack <dir>)\n"
+                 "strata-dsv41 (--model FILE.gguf|DIR [--engram PATH] [--engram-meta PATH] [--dspark FILE.gguf|on|off|none|auto] [--mmproj FILE.gguf] [--lora FILE] [--lora-scale F] | --pack <dir>)\n"
                  "           [--gpus 0,1,...] [--max-context N] [--reserve-mib N]\n"
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--profile-readonly] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark-gguf FILE.gguf] [--dspark-block N] [--dspark-conf F] [--experts N|auto]\n"
@@ -1482,6 +1482,39 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         settle_stop();    // (a line arrived, or the input closed)
         if (!have_line) break;
         if (line == "QUIT") break;
+        if (line == "LORA" || line.rfind("LORA ", 0) == 0) {
+            // Hot-swap dense-writer adapter or update scale between requests:
+            //   LORA <scale> [path|none]   (omit path to adjust scale only; path=none clears adapter)
+            std::string rest = line.size() > 5 ? line.substr(5) : "";
+            size_t sp = rest.find_first_not_of(' ');
+            if (sp == std::string::npos) {
+                std::printf("OK lora=%s\n", m.lora_summary().c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            rest = rest.substr(sp);
+            size_t sp2 = rest.find(' ');
+            const float sc = (float) std::atof((sp2 == std::string::npos ? rest : rest.substr(0, sp2)).c_str());
+            bool ok_lora = true;
+            std::string lerr;
+            if (sp2 == std::string::npos) {
+                m.set_lora_scale(sc);
+            } else {
+                std::string p = rest.substr(sp2 + 1);
+                size_t p0 = p.find_first_not_of(' ');
+                p = p0 == std::string::npos ? "" : p.substr(p0);
+                while (!p.empty() && (p.back() == ' ' || p.back() == '\r' || p.back() == '\n')) p.pop_back();
+                if (p == "none" || p == "-") p.clear();
+                ok_lora = m.set_lora(p, sc, lerr);
+            }
+            m.reset();
+            held.clear();
+            slots.clear();
+            if (ok_lora) std::printf("OK lora=%s\n", m.lora_summary().c_str());
+            else std::printf("ERR %s\n", lerr.c_str());
+            std::fflush(stdout);
+            continue;
+        }
         const bool geni = line.rfind("GENI ", 0) == 0;
         if (!geni && line.rfind("GEN ", 0) != 0) {
             std::printf("ERR unsupported command '%s' (GEN, GENI, STOP and QUIT)\n", line.substr(0, line.find(' ')).c_str());
@@ -2650,6 +2683,8 @@ int main(int argc, char** argv) {
             o.dspark_auto = false;
             spec = true;
         } else if (a == "--mmproj") o.mmproj = val("--mmproj");
+        else if (a == "--lora") o.lora = val("--lora");
+        else if (a == "--lora-scale") o.lora_scale = (float) std::atof(val("--lora-scale").c_str());
         else if (a == "--gpus") {
             for (int g : parse_ids(val("--gpus"))) o.gpus.push_back(g);
         } else if (a == "--max-context") o.max_context = std::atoll(val("--max-context").c_str());
@@ -2767,6 +2802,13 @@ int main(int argc, char** argv) {
     }
     if (o.profile.empty() && !o.pack.empty()) o.profile = o.pack + "/expert-profile.bin";   // "none": no profile
     if (o.profile == "none") o.profile.clear();
+    if (o.lora.empty()) {
+        if (const char* ev = std::getenv("DS4_LORA")) o.lora = ev;
+    }
+    if (const char* ev = std::getenv("DS4_LORA_SCALE")) {
+        // Apply env scale only when CLI left default 1.0f (or explicitly set via env)
+        if (o.lora_scale == 1.0f) o.lora_scale = (float) std::atof(ev);
+    }
     o.vision_only = !enc_rgb.empty();
     o.vision_lazy = serve_mode && !vision_resident && !o.vision_only;   // (--vision-lazy is the same as the default; kept for configs that name it)
     strata::ds4::Model m;

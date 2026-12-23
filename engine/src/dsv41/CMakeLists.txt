@@ -174,6 +174,7 @@ add_library(strata_dsv41_host STATIC
   "${CMAKE_CURRENT_SOURCE_DIR}/ds4_gg_cpu.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/ds4_iq_cpu.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/ds4_direct_gguf.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/ds4_adapter.cpp"
 )
 target_include_directories(strata_dsv41_host PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}"

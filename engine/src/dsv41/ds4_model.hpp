@@ -30,6 +30,8 @@ struct Options {
     std::string engram_meta;          // optional GGUF carrying Engram hash metadata
     std::string dspark_gguf;          // optional Direct-GGUF DSpark-3 file (arch=dflash)
     std::string mmproj;               // optional Direct-GGUF Vision tower file (deepseek41v)
+    std::string lora;                 // optional dense-writer adapter (.safetensors PEFT LoRA or .gguf ninfer.direction/LoRA)
+    float lora_scale = 1.0f;          // adapter strength multiplier (0.0 disables effect without unloading)
     int64_t max_context = 32768;
     std::vector<int> gpus;            // empty: every visible GPU
     int64_t reserve_mib = 600;        // VRAM left free on each GPU
@@ -287,6 +289,10 @@ public:
     bool is_tight_vram() const;   // true on single discrete CUDA GPU <= 17 GiB
 
     void save_profile() const;
+    /// Hot-load / swap / clear (empty path) dense-writer adapter (.safetensors PEFT LoRA or .gguf ninfer.direction/LoRA).
+    bool set_lora(const std::string& path, float scale, std::string& err);
+    void set_lora_scale(float scale);
+    std::string lora_summary() const;
     const Stats& stats() const;
     std::string describe() const;
     /// INFO / VRAM lines for the server's Monitor.

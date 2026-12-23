@@ -20,6 +20,7 @@
 #include "ds4_experts_rule.hpp"
 #include "ds4_engram_io.hpp"
 #include "ds4_direct_gguf.hpp"
+#include "ds4_adapter.hpp"
 
 #include "ds4_gguf.cuh"
 #include "ds4_iq.cuh"
@@ -1028,6 +1029,17 @@ struct Layer {
     // the window's raw rows (kv, then score) to replay the accepted ones
     uint8_t* ring_bak = nullptr;
     float *c_snap = nullptr, *c_rows = nullptr;
+    // optional dense-writer runtime adapter (PEFT/GGUF LoRA or ninfer.direction) on wo_b and shared_experts.w2
+    float *wo_b_lora_A = nullptr, *wo_b_lora_BT = nullptr;
+    int wo_b_lora_r = 0;
+    float wo_b_lora_alpha = 1.0f;
+    float *s2_lora_A = nullptr, *s2_lora_BT = nullptr;
+    int s2_lora_r = 0;
+    float s2_lora_alpha = 1.0f;
+    float *wo_b_dir_BT = nullptr, *wo_b_dir_str = nullptr;
+    int wo_b_dir_r = 0;
+    float *s2_dir_BT = nullptr, *s2_dir_str = nullptr;
+    int s2_dir_r = 0;
     unsigned long long* vram_tab = nullptr;     // device [n_exp]
     std::vector<uint8_t> zc;                    // (the RAM store) expert -> 1: its store slot is GPU-visible, the device computes it over PCIe
     unsigned long long* zc_tab = nullptr;       // device [n_exp]: those slots' device addresses (0: none) - the decode token's zc_stage reads it
@@ -1164,6 +1176,14 @@ struct Model::Impl {
     std::vector<Src> srcs;
     std::vector<Group> groups;
     std::vector<std::unique_ptr<Worker>> workers;   // threads mode: one per device
+    // optional dense-writer adapter state (loaded via --lora or hot-swapped via set_lora)
+    std::string adapter_path;
+    std::string adapter_kind;
+    uint64_t adapter_size = 0;
+    float adapter_scale = 1.0f;
+    int adapter_wo_b = 0, adapter_s2 = 0, adapter_max_rank = 0;
+    size_t adapter_vram = 0;
+    std::vector<std::pair<int, void*>> adapter_allocs;
     bool par = false;                 // threads mode (the windows: decode)
     mutable int all_gfx12 = -1;       // rdna4(): -1 not asked yet
     // Every GPU the engine uses is a gfx1200 / gfx1201 (RDNA4: R9700, RX 9000) in a HIP build.  The DeepSeek engine's share-based defaults (the small
@@ -2030,6 +2050,7 @@ struct Model::Impl {
         warm_end();
         eg_io.stop();   // (its threads write into h_eg)
         for (auto& w : workers) w->stop();
+        free_adapter();
         for (size_t i = 0; i < chunks.size(); ++i)
             if (chunks[i] && chunks[i]->blas) {
                 cudaSetDevice(devs[i].id);
@@ -3968,11 +3989,195 @@ struct Model::Impl {
             views = false;
             std::fprintf(stderr, "ds4: no view of the model's files after the load: unbuffered reads at the drive's rate\n");
         }
+        if (!o.lora.empty()) {
+            if (!set_lora(o.lora, o.lora_scale, err)) return false;
+        }
         if (o.verbose) std::fprintf(stderr, "ds4: loaded in %.1f s\n%s", (now_ms() - t0) / 1000.0, describe().c_str());
         if (chunk > 0) (void) pick_flow_min();   // (the startup line)
         reset();
         start_warm();
         return true;
+    }
+
+    void free_adapter() {
+        for (Dev& d : devs) {
+            cudaSetDevice(d.id);
+            (void) cudaDeviceSynchronize();
+        }
+        for (const auto& kv : adapter_allocs) {
+            cudaSetDevice(kv.first);
+            (void) cudaFree(kv.second);
+        }
+        adapter_allocs.clear();
+        for (Layer& l0 : L) {
+            for (int mi = 0; mi < l0.nm; ++mi) {
+                Layer& l = member(l0, mi);
+                l.wo_b_lora_A = l.wo_b_lora_BT = nullptr;
+                l.wo_b_lora_r = 0;
+                l.wo_b_lora_alpha = 1.0f;
+                l.s2_lora_A = l.s2_lora_BT = nullptr;
+                l.s2_lora_r = 0;
+                l.s2_lora_alpha = 1.0f;
+                l.wo_b_dir_BT = l.wo_b_dir_str = nullptr;
+                l.wo_b_dir_r = 0;
+                l.s2_dir_BT = l.s2_dir_str = nullptr;
+                l.s2_dir_r = 0;
+            }
+        }
+        adapter_path.clear();
+        adapter_kind.clear();
+        adapter_size = 0;
+        adapter_wo_b = 0;
+        adapter_s2 = 0;
+        adapter_max_rank = 0;
+        adapter_vram = 0;
+    }
+
+    bool set_lora(const std::string& path, float scale, std::string& err) {
+        free_adapter();
+        adapter_scale = scale;
+        if (path.empty()) return true;
+        AdapterHost ah;
+        if (!load_adapter_file(path, g.nl, g.dim, g.o_groups * g.o_lora, g.ff, ah, err)) return false;
+        auto upload = [&](Dev& d, const float* src, size_t n, float*& out_ptr) -> bool {
+            void* v = nullptr;
+            cudaSetDevice(d.id);
+            const size_t b = align256(n * sizeof(float));
+            if (cudaMalloc(&v, b) != cudaSuccess) {
+                err = "cudaMalloc adapter (" + std::to_string(b >> 10) + " KiB) on CUDA" + std::to_string(d.id) + " failed";
+                return false;
+            }
+            if (cudaMemcpy(v, src, n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+                (void) cudaFree(v);
+                err = "cudaMemcpy adapter on CUDA" + std::to_string(d.id) + " failed";
+                return false;
+            }
+            adapter_allocs.emplace_back(d.id, v);
+            adapter_vram += b;
+            out_ptr = (float*) v;
+            return true;
+        };
+        for (int il = 0; il < g.nl && il < (int) L.size(); ++il) {
+            Layer& l0 = L[(size_t) il];
+            if (l0.mtp) continue;
+            const LayerAdapterHost& la = ah.layers[(size_t) il];
+            for (int mi = 0; mi < l0.nm; ++mi) {
+                Layer& l = member(l0, mi);
+                Dev& d = devs[(size_t) l.dev];
+                if (la.wo_b_lora.rank > 0 && l.ahn > 0) {
+                    const int r = la.wo_b_lora.rank;
+                    const int k_full = la.wo_b_lora.in_dim;
+                    const int k_loc = l.ogn * g.o_lora;
+                    const int k0 = l.og0 * g.o_lora;
+                    if (l.nm == 1) {
+                        if (!upload(d, la.wo_b_lora.A.data(), la.wo_b_lora.A.size(), l.wo_b_lora_A)) { free_adapter(); return false; }
+                    } else {
+                        std::vector<float> slice((size_t) r * k_loc);
+                        for (int rk = 0; rk < r; ++rk)
+                            std::memcpy(slice.data() + (size_t) rk * k_loc,
+                                        la.wo_b_lora.A.data() + (size_t) rk * k_full + k0,
+                                        (size_t) k_loc * sizeof(float));
+                        if (!upload(d, slice.data(), slice.size(), l.wo_b_lora_A)) { free_adapter(); return false; }
+                    }
+                    if (!upload(d, la.wo_b_lora.B_T.data(), la.wo_b_lora.B_T.size(), l.wo_b_lora_BT)) { free_adapter(); return false; }
+                    l.wo_b_lora_r = r;
+                    l.wo_b_lora_alpha = la.wo_b_lora.alpha_scale;
+                }
+                if (la.s2_lora.rank > 0) {
+                    const int r = la.s2_lora.rank;
+                    const int k_full = la.s2_lora.in_dim;
+                    const int k_loc = l.ffn;
+                    const int k0 = l.ff0;
+                    if (l.nm == 1) {
+                        if (!upload(d, la.s2_lora.A.data(), la.s2_lora.A.size(), l.s2_lora_A)) { free_adapter(); return false; }
+                    } else {
+                        std::vector<float> slice((size_t) r * k_loc);
+                        for (int rk = 0; rk < r; ++rk)
+                            std::memcpy(slice.data() + (size_t) rk * k_loc,
+                                        la.s2_lora.A.data() + (size_t) rk * k_full + k0,
+                                        (size_t) k_loc * sizeof(float));
+                        if (!upload(d, slice.data(), slice.size(), l.s2_lora_A)) { free_adapter(); return false; }
+                    }
+                    if (!upload(d, la.s2_lora.B_T.data(), la.s2_lora.B_T.size(), l.s2_lora_BT)) { free_adapter(); return false; }
+                    l.s2_lora_r = r;
+                    l.s2_lora_alpha = la.s2_lora.alpha_scale;
+                }
+                if (la.wo_b_dir.rank > 0) {
+                    if (!upload(d, la.wo_b_dir.basis_T.data(), la.wo_b_dir.basis_T.size(), l.wo_b_dir_BT) ||
+                        !upload(d, la.wo_b_dir.strength.data(), la.wo_b_dir.strength.size(), l.wo_b_dir_str)) {
+                        free_adapter();
+                        return false;
+                    }
+                    l.wo_b_dir_r = la.wo_b_dir.rank;
+                }
+                if (la.s2_dir.rank > 0) {
+                    if (l.nm > 1) {
+                        free_adapter();
+                        err = "ninfer.direction on ffn.shared_experts.w2 requires --tp 1";
+                        return false;
+                    }
+                    if (!upload(d, la.s2_dir.basis_T.data(), la.s2_dir.basis_T.size(), l.s2_dir_BT) ||
+                        !upload(d, la.s2_dir.strength.data(), la.s2_dir.strength.size(), l.s2_dir_str)) {
+                        free_adapter();
+                        return false;
+                    }
+                    l.s2_dir_r = la.s2_dir.rank;
+                }
+            }
+        }
+        adapter_path = ah.path;
+        adapter_kind = ah.kind;
+        adapter_size = ah.file_size;
+        adapter_wo_b = ah.n_wo_b;
+        adapter_s2 = ah.n_s2;
+        adapter_max_rank = ah.max_rank;
+        std::fprintf(stderr, "ds4: adapter loaded (%s): wo_b=%d s2=%d max_r=%d scale=%.3f vram=%.2f MiB%s [%s]\n",
+                     adapter_kind.c_str(), adapter_wo_b, adapter_s2, adapter_max_rank, adapter_scale,
+                     adapter_vram / 1048576.0,
+                     ah.skipped_other > 0 ? (" (skipped " + std::to_string(ah.skipped_other) + " non-dense tensors)").c_str() : "",
+                     std::filesystem::path(adapter_path).filename().string().c_str());
+        return true;
+    }
+
+    void set_lora_scale(float scale) {
+        for (Dev& d : devs) {
+            cudaSetDevice(d.id);
+            (void) cudaDeviceSynchronize();
+        }
+        adapter_scale = scale;
+    }
+
+    std::string lora_summary() const {
+        if (adapter_path.empty()) return "none";
+        char buf[384];
+        std::snprintf(buf, sizeof buf, "%s (%s wo_b=%d s2=%d r=%d scale=%.3f %.2f MiB)",
+                      std::filesystem::path(adapter_path).filename().string().c_str(),
+                      adapter_kind.c_str(), adapter_wo_b, adapter_s2, adapter_max_rank,
+                      adapter_scale, adapter_vram / 1048576.0);
+        return buf;
+    }
+
+    void apply_lora_wo_b(const Layer& l, const float* x, float* y, int T, int K, int D, cudaStream_t s) const {
+        if (!l.mtp && l.wo_b_lora_r > 0 && adapter_scale != 0.0f) {
+            lora_add(y, x, l.wo_b_lora_A, l.wo_b_lora_BT, T, K, D, l.wo_b_lora_r,
+                     adapter_scale * l.wo_b_lora_alpha, s);
+        }
+    }
+    void apply_dir_wo_b(const Layer& l, float* y, int T, int D, cudaStream_t s) const {
+        if (!l.mtp && l.wo_b_dir_r > 0 && adapter_scale != 0.0f) {
+            dir_project(y, l.wo_b_dir_BT, l.wo_b_dir_str, T, D, l.wo_b_dir_r, adapter_scale, s);
+        }
+    }
+    void apply_lora_s2(const Layer& l, const float* x, float* y, int T, int K, int D, cudaStream_t s) const {
+        if (!l.mtp && l.s2_lora_r > 0 && adapter_scale != 0.0f) {
+            lora_add(y, x, l.s2_lora_A, l.s2_lora_BT, T, K, D, l.s2_lora_r,
+                     adapter_scale * l.s2_lora_alpha, s);
+        }
+    }
+    void apply_dir_s2(const Layer& l, float* y, int T, int D, cudaStream_t s) const {
+        if (!l.mtp && l.s2_dir_r > 0 && adapter_scale != 0.0f) {
+            dir_project(y, l.s2_dir_BT, l.s2_dir_str, T, D, l.s2_dir_r, adapter_scale, s);
+        }
     }
 
 
@@ -8179,6 +8384,10 @@ struct Model::Impl {
            << " tensors.txt:" << size_of(pk.dir + "/tensors.txt");
         for (size_t i = 0; i < pk.files.size(); ++i)
             id << " " << pk.files[i] << ":" << os::file_size(pk.fds[i]);
+        if (!adapter_path.empty() && adapter_scale != 0.0f) {
+            id << " adapter=" << std::filesystem::path(adapter_path).filename().string()
+               << ":" << adapter_size << "@" << adapter_scale;
+        }
         return id.str();
     }
 
@@ -12268,9 +12477,11 @@ struct Model::Impl {
                     return false;
             x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora, c.oa16, s);
             if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err)) return false;
+            apply_lora_wo_b(l, c.oa, c.acc + (size_t) a0 * D, na, OG * g.o_lora, D, s);
             if (a0 == 0 && na == T) dump_sub(d, "ao", l.il, p0, T, c.acc, (size_t) T * D * 4);
         }
         if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
+        apply_dir_wo_b(l, c.acc, T, D, s);
         dump_sub(d, "h_in", l.il, p0, T, c.h, (size_t) T * H * D * 4);
         hc_post_inplace(c.acc, c.h, c.a_post, c.a_comb, D, H, T, s);
         if (dump_l != nullptr && mi == 0) dump_layer(d, c.h, 1000 + l.il, p0, T);   // (after the attention, as the window path)
@@ -12305,6 +12516,8 @@ struct Model::Impl {
         swiglu(c.sg, c.su, T * FF, g.lim, c.sg, s);
         x3::rows_f16(c.sg, FF, nullptr, T, FF, c.sh16, s);
         if (!gemm(d, c, l.s2, c.sh16, FF, T, c.acc, D, 0.0f, err)) return false;
+        apply_lora_s2(l, c.sg, c.acc, T, FF, D, s);
+        apply_dir_s2(l, c.acc, T, D, s);
         prof_mark(d, 2);
         // the expert stream's copies keep going while the device runs this layer's attention, routing and shared expert:
         // the next items (this layer's likely experts, queued when the layer before routed) go out as they are ready and
@@ -14749,9 +14962,11 @@ struct Model::Impl {
                 j[gi] = job(l.wo_a[gi], d.o + (size_t) gi * per, d.oa + (size_t) gi * g.o_lora, T, HQ, (size_t) OG * g.o_lora);
             if (!mv_n(d, j, OG, err)) return false;
             if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
+            apply_lora_wo_b(l, d.oa, d.ao, T, OG * g.o_lora, D, s);
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
         dump_sub(d, "ao", l.il, p0, T, d.ao, (size_t) T * D * 4);
         if (nm > 1) allreduce(d.ao, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
+        apply_dir_wo_b(l, d.ao, T, D, s);
         hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
@@ -14795,6 +15010,8 @@ struct Model::Impl {
             if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
             swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
             if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
+            apply_lora_s2(l, d.sh, d.sh_out, T, FF, D, s);
+            apply_dir_s2(l, d.sh_out, T, D, s);
             prof_mark(d, 2);
             const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
             if (T == 1 && moe_token_path) {
@@ -14918,6 +15135,8 @@ struct Model::Impl {
             if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
             swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
             if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
+            apply_lora_s2(l, d.sh, d.sh_out, T, FF, D, s);
+            apply_dir_s2(l, d.sh_out, T, D, s);
             if (T == 1) {
                 x3::MoeArgs ma;
                 ma.plan_ptr = d.plan_ptr;
@@ -15012,6 +15231,8 @@ struct Model::Impl {
         swiglu(d.sg, d.su, T * g.ff, g.lim, d.sh, s);
         if (ds4_dbg("DS4_DBG_MOE")) dbg_nf("sh", l.il, d.sh, (size_t) T * g.ff);
         if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, g.ff, D)}, err)) return false;
+        apply_lora_s2(l, d.sh, d.sh_out, T, g.ff, D, s);
+        apply_dir_s2(l, d.sh_out, T, D, s);
         const double tw = now_ms();
         CK(cudaEventSynchronize(d.ev));
         st.gpu_wait_ms += now_ms() - tw;
@@ -15571,6 +15792,12 @@ struct Model::Impl {
             v.push_back("NOTE images: OFF - the model's vision tower did not load (" + why + ")");
             v.push_back("INFO vision=off");
         }
+        if (!adapter_path.empty()) {
+            std::snprintf(b, sizeof b, "INFO adapter=%s adapter_kind=%s adapter_scale=%.3f adapter_wo_b=%d adapter_s2=%d adapter_rank=%d",
+                          std::filesystem::path(adapter_path).filename().string().c_str(),
+                          adapter_kind.c_str(), adapter_scale, adapter_wo_b, adapter_s2, adapter_max_rank);
+            v.push_back(b);
+        }
         return v;
     }
 };
@@ -15742,6 +15969,9 @@ std::string Model::slot_identity() const { return p_->slot_identity(); }
 void Model::settle_idle(const std::atomic<bool>& cancel) { p_->cache_settle_idle(cancel); }
 bool Model::router_nonfinite() { return p_->router_nonfinite(); }
 void Model::save_profile() const { p_->save_profile(); }
+bool Model::set_lora(const std::string& path, float scale, std::string& err) { return p_->set_lora(path, scale, err); }
+void Model::set_lora_scale(float scale) { p_->set_lora_scale(scale); }
+std::string Model::lora_summary() const { return p_->lora_summary(); }
 const Stats& Model::stats() const {
     Stats& st = p_->st;
     if (p_->store) {   // (the store keeps its own counters: copied in when asked)

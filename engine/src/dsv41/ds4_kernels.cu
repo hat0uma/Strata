@@ -3029,4 +3029,93 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
     strata_ds4_launch(ar_sum_kernel, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.flags, a.nm, mi, slot, a.slots, seq);
 }
 
+namespace {
+
+__global__ void lora_add_kernel(float* __restrict__ y, const float* __restrict__ x,
+                                const float* __restrict__ A, const float* __restrict__ B_T,
+                                int K, int D, int R, float scale) {
+    constexpr int kTileR = 8;
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* xt = x + (size_t)t * K;
+    float* yt = y + (size_t)t * D;
+    __shared__ float h_sh[kTileR];
+
+    for (int k0 = 0; k0 < R; k0 += kTileR) {
+        const int nr = (k0 + kTileR <= R) ? kTileR : (R - k0);
+        float acc[kTileR];
+#pragma unroll
+        for (int r = 0; r < kTileR; ++r) acc[r] = 0.0f;
+        for (int j = tid; j < K; j += blockDim.x) {
+            const float xv = xt[j];
+#pragma unroll
+            for (int r = 0; r < kTileR; ++r) {
+                if (r < nr) acc[r] = fmaf(xv, A[(size_t)(k0 + r) * K + j], acc[r]);
+            }
+        }
+        for (int r = 0; r < nr; ++r) {
+            const float tot = block_sum(acc[r]);
+            if (tid == 0) h_sh[r] = tot * scale;
+        }
+        __syncthreads();
+        for (int i = tid; i < D; i += blockDim.x) {
+            float dy = 0.0f;
+#pragma unroll
+            for (int r = 0; r < kTileR; ++r) {
+                if (r < nr) dy = fmaf(h_sh[r], B_T[(size_t)(k0 + r) * D + i], dy);
+            }
+            yt[i] += dy;
+        }
+        if (k0 + kTileR < R) __syncthreads();
+    }
+}
+
+__global__ void dir_project_kernel(float* __restrict__ y, const float* __restrict__ basis_T,
+                                   const float* __restrict__ strength, int D, int R, float scale) {
+    constexpr int kMaxR = 16;
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    float* yt = y + (size_t)t * D;
+    __shared__ float c_sh[kMaxR];
+
+    const int nr = R < kMaxR ? R : kMaxR;
+    float acc[kMaxR];
+#pragma unroll
+    for (int r = 0; r < kMaxR; ++r) acc[r] = 0.0f;
+    for (int i = tid; i < D; i += blockDim.x) {
+        const float yv = yt[i];
+#pragma unroll
+        for (int r = 0; r < kMaxR; ++r) {
+            if (r < nr) acc[r] = fmaf(yv, basis_T[(size_t)r * D + i], acc[r]);
+        }
+    }
+    for (int r = 0; r < nr; ++r) {
+        const float tot = block_sum(acc[r]);
+        if (tid == 0) c_sh[r] = scale * strength[r] * tot;
+    }
+    __syncthreads();
+    for (int i = tid; i < D; i += blockDim.x) {
+        float dy = 0.0f;
+#pragma unroll
+        for (int r = 0; r < kMaxR; ++r) {
+            if (r < nr) dy = fmaf(c_sh[r], basis_T[(size_t)r * D + i], dy);
+        }
+        yt[i] -= dy;
+    }
+}
+
+}  // namespace
+
+void lora_add(float* y, const float* x, const float* A, const float* B_T,
+              int T, int K, int D, int R, float scale, cudaStream_t s) {
+    if (T <= 0 || K <= 0 || D <= 0 || R <= 0 || scale == 0.0f) return;
+    strata_ds4_launch(lora_add_kernel, T, kThreads, 0, s, y, x, A, B_T, K, D, R, scale);
+}
+
+void dir_project(float* y, const float* basis_T, const float* strength,
+                 int T, int D, int R, float scale, cudaStream_t s) {
+    if (T <= 0 || D <= 0 || R <= 0 || scale == 0.0f) return;
+    strata_ds4_launch(dir_project_kernel, T, kThreads, 0, s, y, basis_T, strength, D, R, scale);
+}
+
 }  // namespace strata::ds4
