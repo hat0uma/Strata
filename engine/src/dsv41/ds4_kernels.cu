@@ -385,6 +385,104 @@ __global__ void __launch_bounds__(kThreads) hc_mix_split_kernel(const float* __r
     if (threadIdx.x == 0) cnt[t] = 0u;
 }
 
+// Fused split-K hc_mix_split + concurrent hc_pre_norm for T == 1 (n_mix == 24, hcdim % 12 == 0):
+// Blocks 0..71 (24 * 3) compute split-K dots of fn[m] and (m == 0 only) ss = sum(h^2), writing deterministic
+// partials to mixes[32..106]; the 72nd finishing block scales all 24 mixes and runs hc_split_body.
+// Block 72 runs hc_pre_norm_vec4 concurrently on the same hot d.h in L2, saving 80 launches/token.
+__global__ void __launch_bounds__(kThreads) hc_mix_split_pre_norm_kernel(
+    const float* __restrict__ h, const float* __restrict__ fn, int hcdim, float eps, float* mixes, unsigned* cnt,
+    const float* __restrict__ scale, const float* __restrict__ base, int hc, int iters, float hc_eps,
+    float* pre, float* post, float* comb, const float* __restrict__ pre_in, const float* __restrict__ norm_w,
+    int dim, float* __restrict__ x_out) {
+    constexpr int kSplitK = 3;
+    constexpr int kNMix = 24;
+    if (blockIdx.x == kNMix * kSplitK) {
+        const int dim4 = dim >> 2;
+        float ms[8];
+        for (int s = 0; s < hc; ++s) ms[s] = pre_in[s];
+        float4 r[8];
+        float ss = 0.0f;
+        int n = 0;
+        for (int e = threadIdx.x; e < dim4; e += kThreads, ++n) {
+            float ax = 0.0f, ay = 0.0f, az = 0.0f, aw = 0.0f;
+            for (int s = 0; s < hc; ++s) {
+                const float m = ms[s];
+                const float4 hv = ((const float4*) (h + (size_t) s * dim))[e];
+                ax += m * hv.x;
+                ay += m * hv.y;
+                az += m * hv.z;
+                aw += m * hv.w;
+            }
+            r[n] = make_float4(ax, ay, az, aw);
+            ss += ax * ax + ay * ay + az * az + aw * aw;
+        }
+        const float inv = rsqrtf(block_sum(ss) / (float) dim + eps);
+        float4* x4 = (float4*) x_out;
+        const float4* w4 = (const float4*) norm_w;
+        n = 0;
+        for (int e = threadIdx.x; e < dim4; e += kThreads, ++n) {
+            if (w4 != nullptr) {
+                const float4 wv = w4[e];
+                x4[e] = make_float4(r[n].x * inv * wv.x, r[n].y * inv * wv.y, r[n].z * inv * wv.z, r[n].w * inv * wv.w);
+            } else {
+                x4[e] = r[n];
+            }
+        }
+        return;
+    }
+    const int m = blockIdx.x / kSplitK;
+    const int kp = blockIdx.x - m * kSplitK;
+    const int hcd4 = hcdim >> 2;
+    const int chunk = hcd4 / kSplitK;
+    const int k0 = kp * chunk;
+    const int k1 = k0 + chunk;
+    const float4* h4 = (const float4*) h;
+    const float4* w4 = (const float4*) (fn + (size_t) m * hcdim);
+    float acc = 0.0f, ss = 0.0f;
+    if (m == 0) {
+        for (int k = k0 + threadIdx.x; k < k1; k += kThreads) {
+            const float4 hv = h4[k];
+            const float4 wv = w4[k];
+            acc += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
+            ss += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+        }
+    } else {
+        for (int k = k0 + threadIdx.x; k < k1; k += kThreads) {
+            const float4 hv = h4[k];
+            const float4 wv = w4[k];
+            acc += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
+        }
+    }
+    acc = block_sum(acc);
+    if (m == 0) ss = block_sum(ss);
+    __shared__ unsigned last;
+    __shared__ float smx[32];
+    if (threadIdx.x == 0) {
+        mixes[32 + m * kSplitK + kp] = acc;
+        if (m == 0) mixes[32 + kNMix * kSplitK + kp] = ss;
+        __threadfence();
+        last = atomicAdd(cnt, 1u) == (unsigned) (kNMix * kSplitK - 1) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    if (threadIdx.x < 32) {
+        const volatile float* vm = (const volatile float*) mixes;
+        const float tot_ss = vm[32 + kNMix * kSplitK + 0] + vm[32 + kNMix * kSplitK + 1] + vm[32 + kNMix * kSplitK + 2];
+        const float inv = rsqrtf(tot_ss / (float) hcdim + eps);
+        float v = 0.0f;
+        if (threadIdx.x < kNMix) {
+            const int base_i = 32 + threadIdx.x * kSplitK;
+            v = (vm[base_i + 0] + vm[base_i + 1] + vm[base_i + 2]) * inv;
+            mixes[threadIdx.x] = v;
+        }
+        smx[threadIdx.x] = v;
+        __syncwarp();
+        hc_split_body(smx, 0, threadIdx.x, scale, base, hc, iters, hc_eps, pre, post, comb);
+    }
+    if (threadIdx.x == 0) cnt[0] = 0u;
+}
+
 __global__ void __launch_bounds__(1024) hc_pre_norm_kernel(const float* __restrict__ h, const float* __restrict__ mix,
                                                            const float* __restrict__ w, int dim, int hc, float eps,
                                                            float* __restrict__ x) {
@@ -406,6 +504,46 @@ __global__ void __launch_bounds__(1024) hc_pre_norm_kernel(const float* __restri
     for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) x[e] = w != nullptr ? r[n] * inv * w[e] : r[n];
 }
 
+__global__ void __launch_bounds__(512) hc_pre_norm_vec4_kernel(const float* __restrict__ h, const float* __restrict__ mix,
+                                                               const float* __restrict__ w, int dim, int hc, float eps,
+                                                               float* __restrict__ x) {
+    const int t = blockIdx.x;
+    const int dim4 = dim >> 2;
+    h += (size_t) t * hc * dim;
+    mix += (size_t) t * 8;
+    x += (size_t) t * dim;
+    float ms[8];
+    for (int s = 0; s < hc; ++s) ms[s] = mix[s];
+    float4 r[4];
+    float ss = 0.0f;
+    int n = 0;
+    for (int e = threadIdx.x; e < dim4; e += blockDim.x, ++n) {
+        float ax = 0.0f, ay = 0.0f, az = 0.0f, aw = 0.0f;
+        for (int s = 0; s < hc; ++s) {
+            const float m = ms[s];
+            const float4 hv = ((const float4*) (h + (size_t) s * dim))[e];
+            ax += m * hv.x;
+            ay += m * hv.y;
+            az += m * hv.z;
+            aw += m * hv.w;
+        }
+        r[n] = make_float4(ax, ay, az, aw);
+        ss += ax * ax + ay * ay + az * az + aw * aw;
+    }
+    const float inv = rsqrtf(block_sum(ss) / (float) dim + eps);
+    float4* x4 = (float4*) x;
+    const float4* w4 = (const float4*) w;
+    n = 0;
+    for (int e = threadIdx.x; e < dim4; e += blockDim.x, ++n) {
+        if (w4 != nullptr) {
+            const float4 wv = w4[e];
+            x4[e] = make_float4(r[n].x * inv * wv.x, r[n].y * inv * wv.y, r[n].z * inv * wv.z, r[n].w * inv * wv.w);
+        } else {
+            x4[e] = r[n];
+        }
+    }
+}
+
 __global__ void hc_post_kernel(const float* __restrict__ y, const float* __restrict__ res,
                                const float* __restrict__ post, const float* __restrict__ comb, int dim, int hc,
                                float* __restrict__ out) {
@@ -416,6 +554,28 @@ __global__ void hc_post_kernel(const float* __restrict__ y, const float* __restr
     float a = post[(size_t) t * 8 + k] * y[(size_t) t * dim + e];
     for (int j = 0; j < hc; ++j) a += comb[(size_t) t * 64 + j * hc + k] * r[(size_t) j * dim + e];
     out[(size_t) t * hc * dim + i] = a;
+}
+
+__global__ void __launch_bounds__(kThreads) hc_post_vec4_kernel(const float* __restrict__ y, const float* __restrict__ res,
+                                                                const float* __restrict__ post, const float* __restrict__ comb,
+                                                                int dim, int hc, float* __restrict__ out) {
+    const int dim4 = dim >> 2;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (i >= dim4 * hc) return;
+    const int k = i / dim4, e = i - k * dim4;
+    const float* r = res + (size_t) t * hc * dim;
+    const float pk = post[(size_t) t * 8 + k];
+    const float4 yv = ((const float4*) (y + (size_t) t * dim))[e];
+    float ax = pk * yv.x, ay = pk * yv.y, az = pk * yv.z, aw = pk * yv.w;
+    for (int j = 0; j < hc; ++j) {
+        const float cjk = comb[(size_t) t * 64 + j * hc + k];
+        const float4 rv = ((const float4*) (r + (size_t) j * dim))[e];
+        ax += cjk * rv.x;
+        ay += cjk * rv.y;
+        az += cjk * rv.z;
+        aw += cjk * rv.w;
+    }
+    ((float4*) (out + (size_t) t * hc * dim))[i] = make_float4(ax, ay, az, aw);
 }
 
 // ---------------------------------------------------------------- gemv over F16 weights, a warp a row
@@ -524,6 +684,32 @@ __global__ void __launch_bounds__(kThreads) gemv_bf16_kernel(const uint16_t* __r
     if (lane == 0) y[(size_t) t * ldy + row] = acc;
 }
 
+__global__ void __launch_bounds__(128) gemv_bf16_vec8_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x,
+                                                             int n, int k, float* __restrict__ y, int ldy) {
+    const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31, t = blockIdx.y;
+    if (row >= n) return;
+    const uint4* w = (const uint4*) (W + (size_t) row * k);
+    const float4* xv = (const float4*) (x + (size_t) t * k);
+    float acc = 0.0f;
+    const int k8 = k >> 3;
+    for (int c = lane; c < k8; c += 32) {
+        const uint4 p = w[c];
+        const float4 b0 = xv[2 * c];
+        const float4 b1 = xv[2 * c + 1];
+        acc = fmaf(__uint_as_float((p.x & 0xffffu) << 16), b0.x, acc);
+        acc = fmaf(__uint_as_float(p.x & 0xffff0000u), b0.y, acc);
+        acc = fmaf(__uint_as_float((p.y & 0xffffu) << 16), b0.z, acc);
+        acc = fmaf(__uint_as_float(p.y & 0xffff0000u), b0.w, acc);
+        acc = fmaf(__uint_as_float((p.z & 0xffffu) << 16), b1.x, acc);
+        acc = fmaf(__uint_as_float(p.z & 0xffff0000u), b1.y, acc);
+        acc = fmaf(__uint_as_float((p.w & 0xffffu) << 16), b1.z, acc);
+        acc = fmaf(__uint_as_float(p.w & 0xffff0000u), b1.w, acc);
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[(size_t) t * ldy + row] = acc;
+}
+
 __global__ void __launch_bounds__(kThreads) bf16_to_f32_kernel(const uint16_t* __restrict__ src, float* __restrict__ dst,
                                                                size_t n4) {
     const size_t i = (size_t) blockIdx.x * kThreads + threadIdx.x;
@@ -563,8 +749,8 @@ __global__ void __launch_bounds__(512) route_kernel(const float* __restrict__ lo
                                                     int n, int k, float route_scale, int* idx, float* w,
                                                     const float* __restrict__ bias_vl, const VlBits vl) {
     __shared__ float sc[1024], bs[1024];
-    __shared__ float bv[32];
-    __shared__ int bi[32];
+    __shared__ float bv[2][32];
+    __shared__ int bi[2][32];
     __shared__ int pick[16];
     const int t = blockIdx.x;
     logits += (size_t) t * 1024;
@@ -576,7 +762,37 @@ __global__ void __launch_bounds__(512) route_kernel(const float* __restrict__ lo
         bs[i] = sc[i] + bias[i];
     }
     __syncthreads();
-    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5, nw = (int) (blockDim.x >> 5);
+    if (n <= (int) blockDim.x) {
+        float my_bs = (threadIdx.x < n) ? bs[threadIdx.x] : -FLT_MAX;
+        for (int r = 0; r < k; ++r) {
+            const int db = r & 1;
+            float best = my_bs;
+            int bix = (threadIdx.x < n) ? (int) threadIdx.x : 0x7fffffff;
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, bix, o);
+                if (ov > best || (ov == best && oi < bix)) best = ov, bix = oi;
+            }
+            if (lane == 0) bv[db][wp] = best, bi[db][wp] = bix;
+            __syncthreads();
+            float wb = lane < nw ? bv[db][lane] : -FLT_MAX;
+            int wi = lane < nw ? bi[db][lane] : 0x7fffffff;
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, wb, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, wi, o);
+                if (ov > wb || (ov == wb && oi < wi)) wb = ov, wi = oi;
+            }
+            if (wi >= n) {
+                if (threadIdx.x == 0) pick[r] = route_fallback_pick(pick, r, n);
+                __syncthreads();
+                wi = pick[r];
+            } else if (threadIdx.x == 0) {
+                pick[r] = wi;
+            }
+            if ((int) threadIdx.x == wi) my_bs = -FLT_MAX;
+        }
+    } else {
     for (int r = 0; r < k; ++r) {
         float best = -FLT_MAX;
         int bix = 0x7fffffff;
@@ -587,18 +803,19 @@ __global__ void __launch_bounds__(512) route_kernel(const float* __restrict__ lo
             const int oi = __shfl_xor_sync(0xffffffffu, bix, o);
             if (ov > best || (ov == best && oi < bix)) best = ov, bix = oi;
         }
-        if (lane == 0) bv[wp] = best, bi[wp] = bix;
+        if (lane == 0) bv[0][wp] = best, bi[0][wp] = bix;
         __syncthreads();
         if (threadIdx.x == 0) {
             float b = -FLT_MAX;
             int ix = 0x7fffffff;
-            for (int q = 0; q < (int) (blockDim.x >> 5); ++q)
-                if (bv[q] > b || (bv[q] == b && bi[q] < ix)) b = bv[q], ix = bi[q];
+            for (int q = 0; q < nw; ++q)
+                if (bv[0][q] > b || (bv[0][q] == b && bi[0][q] < ix)) b = bv[0][q], ix = bi[0][q];
             if (ix >= n) ix = route_fallback_pick(pick, r, n);   // (a non-finite gate input: see route_fallback_pick)
             pick[r] = ix;
             bs[ix] = -FLT_MAX;
         }
         __syncthreads();
+    }
     }
     if (threadIdx.x == 0) {
         float s = 0.0f;
@@ -1889,10 +2106,11 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
                                                             float route_scale, const unsigned long long* __restrict__ vram,
                                                             const float* __restrict__ x, int dim, int* idx, float* w,
                                                             unsigned long long* plan_ptr, Req* req,
-                                                            const float* __restrict__ bias_vl, unsigned vl) {
+                                                            const float* __restrict__ bias_vl, unsigned vl,
+                                                            unsigned seq, int na0, int na1, int do_pub) {
     __shared__ float sc[1024], bs[1024];
-    __shared__ float bv[32];
-    __shared__ int bi[32];
+    __shared__ float bv[2][32];
+    __shared__ int bi[2][32];
     __shared__ int pick[16];
     __shared__ int on_cpu;
     const int t = blockIdx.x;
@@ -1905,7 +2123,37 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
         bs[i] = sc[i] + bias[i];
     }
     __syncthreads();
-    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5, nw = (int) (blockDim.x >> 5);
+    if (n <= (int) blockDim.x) {
+        float my_bs = (threadIdx.x < n) ? bs[threadIdx.x] : -FLT_MAX;
+        for (int r = 0; r < k; ++r) {
+            const int db = r & 1;
+            float best = my_bs;
+            int bix = (threadIdx.x < n) ? (int) threadIdx.x : 0x7fffffff;
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, bix, o);
+                if (ov > best || (ov == best && oi < bix)) best = ov, bix = oi;
+            }
+            if (lane == 0) bv[db][wp] = best, bi[db][wp] = bix;
+            __syncthreads();
+            float wb = lane < nw ? bv[db][lane] : -FLT_MAX;
+            int wi = lane < nw ? bi[db][lane] : 0x7fffffff;
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, wb, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, wi, o);
+                if (ov > wb || (ov == wb && oi < wi)) wb = ov, wi = oi;
+            }
+            if (wi >= n) {
+                if (threadIdx.x == 0) pick[r] = route_fallback_pick(pick, r, n);
+                __syncthreads();
+                wi = pick[r];
+            } else if (threadIdx.x == 0) {
+                pick[r] = wi;
+            }
+            if ((int) threadIdx.x == wi) my_bs = -FLT_MAX;
+        }
+    } else {
     for (int r = 0; r < k; ++r) {
         float best = -FLT_MAX;
         int bix = 0x7fffffff;
@@ -1916,18 +2164,19 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
             const int oi = __shfl_xor_sync(0xffffffffu, bix, o);
             if (ov > best || (ov == best && oi < bix)) best = ov, bix = oi;
         }
-        if (lane == 0) bv[wp] = best, bi[wp] = bix;
+        if (lane == 0) bv[0][wp] = best, bi[0][wp] = bix;
         __syncthreads();
         if (threadIdx.x == 0) {
             float b = -FLT_MAX;
             int ix = 0x7fffffff;
-            for (int q = 0; q < (int) (blockDim.x >> 5); ++q)
-                if (bv[q] > b || (bv[q] == b && bi[q] < ix)) b = bv[q], ix = bi[q];
+            for (int q = 0; q < nw; ++q)
+                if (bv[0][q] > b || (bv[0][q] == b && bi[0][q] < ix)) b = bv[0][q], ix = bi[0][q];
             if (ix >= n) ix = route_fallback_pick(pick, r, n);   // (a non-finite gate input: see route_fallback_pick)
             pick[r] = ix;
             bs[ix] = -FLT_MAX;
         }
         __syncthreads();
+    }
     }
     if (threadIdx.x == 0) {
         float s = 0.0f;
@@ -1944,13 +2193,31 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
                 req->w[t][r] = wv;
             }
         }
+        if (do_pub && req != nullptr) {
+            req->na[0] = na0;
+            req->na[1] = na1;
+            req->T = 1;
+        }
         on_cpu = cpu;
     }
-    // the token's FFN input to the host only where the CPU lane reads it (a pick of its on the CPU lane): each row
-    // 20 KB over PCIe, where most windows have none
+    // the token's FFN input to the host only where the CPU lane reads it (a pick of its on the CPU lane): 16-byte PCIe writes
     __syncthreads();
-    if (req != nullptr && on_cpu)
-        for (int i = threadIdx.x; i < dim; i += blockDim.x) req->x[t][i] = x[(size_t) t * dim + i];
+    if (req != nullptr && on_cpu) {
+        const float* xt = x + (size_t) t * dim;
+        if ((dim & 3) == 0 && ((((uintptr_t) xt | (uintptr_t) req->x[t]) & 15u) == 0)) {
+            const int dim4 = dim >> 2;
+            const float4* src4 = (const float4*) xt;
+            float4* dst4 = (float4*) req->x[t];
+            for (int i = threadIdx.x; i < dim4; i += blockDim.x) dst4[i] = src4[i];
+        } else {
+            for (int i = threadIdx.x; i < dim; i += blockDim.x) req->x[t][i] = xt[i];
+        }
+    }
+    if (do_pub && req != nullptr) {
+        if (on_cpu || threadIdx.x == 0) __threadfence_system();
+        __syncthreads();
+        if (threadIdx.x == 0) *(volatile unsigned*) &req->seq = seq;
+    }
 }
 
 // a later layer's m likely picks (route_kernel's choice from its logits) into req->ahead[t][off ..)
@@ -1994,7 +2261,6 @@ __global__ void __launch_bounds__(512) route_ahead_kernel(const float* __restric
 }
 
 __global__ void publish_kernel(Req* req, int T, unsigned seq, int na0, int na1) {
-    __threadfence_system();
     req->na[0] = na0;
     req->na[1] = na1;
     req->T = T;
@@ -2472,9 +2738,10 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
         return;
     }
 #endif
+    const int do_pub = (req != nullptr && T == 1) ? 1 : 0;
     strata_ds4_launch(route_publish_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, vram, x, dim, idx, w, plan_ptr, req,
-                                           vl != 0 ? bias_vl : nullptr, vl);
-    if (req != nullptr) strata_ds4_launch(publish_kernel, 1, 1, 0, s, req, T, seq, na0, na1);
+                                           vl != 0 ? bias_vl : nullptr, vl, seq, na0, na1, do_pub);
+    if (req != nullptr && !do_pub) strata_ds4_launch(publish_kernel, 1, 1, 0, s, req, T, seq, na0, na1);
 }
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s) {
 #if defined(STRATA_METAL)
@@ -2598,6 +2865,20 @@ void hc_mix_split(const float* h, const float* fn, int hcdim, int n_mix, int T, 
     strata_ds4_launch(hc_mix_split_kernel, dim3(n_mix, T), kThreads, 0, s, h, fn, hcdim, eps, mixes, cnt, scale, base, hc, iters, hc_eps, pre,
                                                             post, comb);
 }
+void hc_mix_split_pre_norm(const float* h, const float* fn, int hcdim, int n_mix, int T, float eps, float* mixes,
+                           unsigned* cnt, const float* scale, const float* base, int hc, int iters, float hc_eps,
+                           float* pre, float* post, float* comb, const float* pre_in, const float* norm_w, int dim,
+                           float* x, cudaStream_t s) {
+    if (T == 1 && n_mix == 24 && hc <= 8 && (dim & 3) == 0 && (dim >> 2) <= 2048 && (hcdim % 12) == 0 &&
+        ((((uintptr_t) h | (uintptr_t) fn | (uintptr_t) x | (uintptr_t) norm_w) & 15u) == 0)) {
+        strata_ds4_launch(hc_mix_split_pre_norm_kernel, 73, kThreads, 0, s, h, fn, hcdim, eps, mixes, cnt, scale, base,
+                          hc, iters, hc_eps, pre, post, comb, pre_in, norm_w, dim, x);
+        return;
+    }
+    hc_mix_split(h, fn, hcdim, n_mix, T, eps, mixes, cnt, scale, base, hc, iters, hc_eps, pre, post, comb, s);
+    hc_pre_norm(h, pre_in, norm_w, dim, hc, T, eps, x, s);
+}
+
 void hc_split(const float* mixes, const float* scale, const float* base, int hc, int iters, float hc_eps, int T,
               float* pre, float* post, float* comb, cudaStream_t s) {
 #if defined(STRATA_METAL)
@@ -2623,6 +2904,12 @@ void hc_pre_norm(const float* h, const float* mix, const float* w, int dim, int 
 #if defined(STRATA_METAL)
     if (strata::dsv41::metal_host::hc_pre_norm(h, mix, w, dim, hc, T, eps, x)) return;
 #endif
+    const bool v4 = (dim & 3) == 0 && (dim >> 2) <= 2048 && hc <= 8 &&
+                    ((((uintptr_t) h | (uintptr_t) x | (uintptr_t) w) & 15u) == 0);
+    if (v4) {
+        strata_ds4_launch(hc_pre_norm_vec4_kernel, T, 512, 0, s, h, mix, w, dim, hc, eps, x);
+        return;
+    }
     strata_ds4_launch(hc_pre_norm_kernel, T, 1024, 0, s, h, mix, w, dim, hc, eps, x);
 }
 void hc_post(const float* y, const float* res, const float* post, const float* comb, int dim, int hc, int T,
@@ -2630,6 +2917,12 @@ void hc_post(const float* y, const float* res, const float* post, const float* c
 #if defined(STRATA_METAL)
     if (strata::dsv41::metal_host::hc_post_v(y, res, post, comb, dim, hc, T, out)) return;
 #endif
+    const bool v4 = (dim & 3) == 0 && ((((uintptr_t) y | (uintptr_t) res | (uintptr_t) out) & 15u) == 0);
+    if (v4) {
+        const int dim4 = dim >> 2;
+        strata_ds4_launch(hc_post_vec4_kernel, dim3(cdiv(dim4 * hc, kThreads), T), kThreads, 0, s, y, res, post, comb, dim, hc, out);
+        return;
+    }
     strata_ds4_launch(hc_post_kernel, dim3(cdiv(dim * hc, kThreads), T), kThreads, 0, s, y, res, post, comb, dim, hc, out);
 }
 
@@ -2694,7 +2987,12 @@ void gemv_f32(const float* W, const float* x, int n, int k, int T, float* y, int
     if (T > 0) strata_ds4_launch(gemv_f32_kernel, dim3(cdiv(n, kThreads / 32), T), kThreads, 0, s, W, x, n, k, y, ldy);
 }
 void gemv_bf16(const uint16_t* W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s) {
-    if (T > 0) strata_ds4_launch(gemv_bf16_kernel, dim3(cdiv(n, kThreads / 32), T), kThreads, 0, s, W, x, n, k, y, ldy);
+    if (T <= 0) return;
+    if (T == 1 && (k & 7) == 0 && ((((uintptr_t) W | (uintptr_t) x) & 15u) == 0)) {
+        strata_ds4_launch(gemv_bf16_vec8_kernel, dim3(cdiv(n, 4), 1), 128, 0, s, W, x, n, k, y, ldy);
+        return;
+    }
+    strata_ds4_launch(gemv_bf16_kernel, dim3(cdiv(n, kThreads / 32), T), kThreads, 0, s, W, x, n, k, y, ldy);
 }
 void bf16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s) {
     const size_t n4 = n / 4;
@@ -3280,8 +3578,9 @@ void lora_add(float* y, const float* x, const float* A, const float* B_T,
     if (T <= 0 || K <= 0 || D <= 0 || R <= 0 || scale == 0.0f) return;
     const bool aligned4 = ((K & 3) == 0) && ((D & 3) == 0) &&
                           ((((uintptr_t) y | (uintptr_t) x | (uintptr_t) A | (uintptr_t) B_T) & 15u) == 0);
-    static const bool force_1blk = std::getenv("DS4_LORA_1BLK") != nullptr && std::atoi(std::getenv("DS4_LORA_1BLK")) != 0;
-    if (!force_1blk && aligned4 && scratch != nullptr && T <= 16 && R <= kLoRaMaxR) {
+    static const int lora_1blk_env = std::getenv("DS4_LORA_1BLK") != nullptr ? std::atoi(std::getenv("DS4_LORA_1BLK")) : -1;
+    const bool use_1blk = lora_1blk_env > 0 || (lora_1blk_env < 0 && T == 1 && R <= 4 && K <= 8192);
+    if (!use_1blk && aligned4 && scratch != nullptr && T <= 16 && R <= kLoRaMaxR) {
         const int G = std::max(1, std::min(32, cdiv(K >> 2, kLoRaBlk)));
         strata_ds4_launch(lora_a_part_kernel, dim3((unsigned) G, (unsigned) T), kLoRaBlk, 0, s, x, A, scratch, K, R);
         strata_ds4_launch(lora_b_add_kernel, dim3((unsigned) cdiv(D >> 2, kLoRaBlk), (unsigned) T), kLoRaBlk, 0, s, y, B_T, scratch, D, R, G, scale);

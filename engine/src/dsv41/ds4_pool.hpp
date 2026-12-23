@@ -35,9 +35,15 @@ inline void cpu_relax() {
 class Pool {
 public:
     explicit Pool(int n, const std::vector<int>& cpus = {}, int spin_us = 200) : spin_us_(spin_us) {
+#if defined(_WIN32)
+        static const int rt_prio = std::getenv("DS4_RT_PRIO") ? std::atoi(std::getenv("DS4_RT_PRIO")) : 0;
+#endif
         for (int i = 0; i < n; ++i) {
             th_.emplace_back([this] { loop(); });
             if (!cpus.empty()) os::pin_thread(th_.back(), cpus[(size_t) i % cpus.size()]);
+#if defined(_WIN32)
+            if (rt_prio == 1) SetThreadPriority((HANDLE) th_.back().native_handle(), THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
         }
     }
     ~Pool() {

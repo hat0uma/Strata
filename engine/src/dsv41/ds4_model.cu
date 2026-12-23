@@ -1828,6 +1828,13 @@ struct Model::Impl {
     std::vector<std::vector<cudaEvent_t>> prof_pool;   // CUDA events belong to the device that created them
     bool prof_failed = false;
     bool prof_window = false;   // (decode windows only: T == 1)
+    const bool fine_on = std::getenv("DS4_PROF_FINE") != nullptr && std::atoi(std::getenv("DS4_PROF_FINE")) != 0;
+    bool fine_window = false;
+    std::vector<ProfMark> fine_marks;
+    double fine_ms[20] = {};
+    int fine_tokens = 0;
+    double fine_wall_ms = 0.0;
+    double fine_tok_t0 = 0.0;
     const bool prof_sync_on = std::getenv("DS4_PROF_SYNC") != nullptr;
     double prof_sync_t = 0;     // DS4_PROF_SYNC: the host clock at the last mark
     // ... and a run of chunks' (prof_chunk): a layer's start, after its attention, after the routing and the shared
@@ -1996,6 +2003,68 @@ struct Model::Impl {
         }
         prof_marks = std::move(retry);
     }
+    void fine_mark(const Dev& d, int stage) {
+        if (!fine_window || prof_failed) return;
+        std::lock_guard<std::mutex> lk(prof_mu);
+        if (d.id < 0 || (size_t) d.id >= prof_pool.size()) return;
+        if (cudaSetDevice(d.id) != cudaSuccess) return;
+        auto& pool = prof_pool[(size_t) d.id];
+        cudaEvent_t e = nullptr;
+        if (pool.empty()) {
+            if (cudaEventCreate(&e) != cudaSuccess) return;
+        } else {
+            e = pool.back();
+            pool.pop_back();
+        }
+        if (cudaEventRecord(e, d.st) != cudaSuccess) { (void) cudaEventDestroy(e); return; }
+        fine_marks.push_back({d.id, e, stage});
+    }
+    void fine_print_and_reset(const char* tag) {
+        if (fine_tokens <= 0) return;
+        static const char* nm[20] = {
+            "gap_before_layer", "engram", "attn_hc", "wq_a_wkv_comp", "wq_b_rope",
+            "attn_core", "wo_a", "wo_b", "lora_wo_b", "attn_hc_post",
+            "ffn_hc", "gate_route", "s1_s3_swiglu", "s2", "lora_s2",
+            "moe_gu", "wait_seq", "moe_dn_post", "lm_head", "other"
+        };
+        double gpu_tot = 0.0;
+        for (int i = 0; i < 20; ++i) gpu_tot += fine_ms[i];
+        const double inv = 1.0 / (double) fine_tokens;
+        std::fprintf(stderr, "ds4 fine_prof (%s, %d tok): wall=%.2f ms/tok (%.2f t/s)  gpu_sum=%.2f ms/tok  host_gap=%.2f ms/tok\n",
+                     tag, fine_tokens, fine_wall_ms * inv, 1000.0 / std::max(1e-6, fine_wall_ms * inv),
+                     gpu_tot * inv, (fine_wall_ms - gpu_tot) * inv);
+        for (int i = 0; i < 19; ++i) {
+            const double v = fine_ms[i] * inv;
+            if (v >= 0.005 || i == 8 || i == 14) {
+                std::fprintf(stderr, "  %-18s %6.2f ms/tok (%4.1f%%)\n", nm[i], v, gpu_tot > 0 ? 100.0 * fine_ms[i] / gpu_tot : 0.0);
+            }
+        }
+        std::fflush(stderr);
+        for (int i = 0; i < 20; ++i) fine_ms[i] = 0.0;
+        fine_wall_ms = 0.0;
+        fine_tokens = 0;
+    }
+    void fine_collect() {
+        if (!fine_window) return;
+        std::lock_guard<std::mutex> lk(prof_mu);
+        fine_wall_ms += now_ms() - fine_tok_t0;
+        cudaEvent_t prev = nullptr;
+        int cur_dev = -1;
+        for (const ProfMark& m : fine_marks) {
+            if (cur_dev != m.dev) { (void) cudaSetDevice(m.dev); cur_dev = m.dev; }
+            if (prev != nullptr) {
+                float ms = 0.0f;
+                if (cudaEventElapsedTime(&ms, prev, m.ev) == cudaSuccess && m.stage >= 0 && m.stage < 20) {
+                    fine_ms[m.stage] += ms;
+                }
+            }
+            prev = m.ev;
+        }
+        for (const ProfMark& m : fine_marks) prof_pool[(size_t) m.dev].push_back(m.ev);
+        fine_marks.clear();
+        ++fine_tokens;
+        if (fine_tokens >= 128) fine_print_and_reset("128tok");
+    }
     void dump_layer(Dev& d, const float* h, int il, int64_t p0, int T) {
         std::vector<float> v((size_t) T * g.hc * g.dim);
         cudaSetDevice(d.id);
@@ -2102,6 +2171,11 @@ struct Model::Impl {
             for (cudaEvent_t e : prof_pool[di]) (void) cudaEventDestroy(e);
         }
         for (const ProfMark& m : prof_marks) {
+            if (m.dev < 0 || (size_t) m.dev >= prof_pool.size()) continue;
+            if (cudaSetDevice(m.dev) == cudaSuccess) (void) cudaEventDestroy(m.ev);
+        }
+        fine_print_and_reset("final");
+        for (const ProfMark& m : fine_marks) {
             if (m.dev < 0 || (size_t) m.dev >= prof_pool.size()) continue;
             if (cudaSetDevice(m.dev) == cudaSuccess) (void) cudaEventDestroy(m.ev);
         }
@@ -2898,7 +2972,7 @@ struct Model::Impl {
         if (ids.empty())
             for (int i = 0; i < ndev; ++i) ids.push_back(i);
         devs.resize(ids.size());
-        if (prof_on) prof_pool.resize((size_t) ndev);
+        if (prof_on || fine_on) prof_pool.resize((size_t) ndev);
         for (size_t i = 0; i < ids.size(); ++i) {
             Dev& d = devs[i];
             d.id = ids[i];
@@ -3949,9 +4023,19 @@ struct Model::Impl {
             ahead_rank.assign(L.size() * 1024, 0);
             ahead_for.assign(L.size(), 0);
             const int core = !cores.empty() && !cores[0].empty() ? cores[0][0] : -1;
-            const bool skip_svc_pin = (NH == 1 && cgroup_cpu_quota() > 0 && std::getenv("DS4_FORCE_PIN") == nullptr);
+            const bool no_pin = std::getenv("DS4_NO_PIN") != nullptr && std::atoi(std::getenv("DS4_NO_PIN")) != 0;
+            const bool skip_svc_pin = no_pin || (NH == 1 && cgroup_cpu_quota() > 0 && std::getenv("DS4_FORCE_PIN") == nullptr);
+#if defined(_WIN32)
+            const int rt_prio = std::getenv("DS4_RT_PRIO") ? std::atoi(std::getenv("DS4_RT_PRIO")) : 0;
+            if (rt_prio == 1) SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+            else if (rt_prio >= 2) SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+#endif
             service = std::thread([this, core, skip_svc_pin] {
                 if (core >= 0 && !skip_svc_pin) pin_self(core);
+#if defined(_WIN32)
+                if (std::getenv("DS4_RT_PRIO") && std::atoi(std::getenv("DS4_RT_PRIO")) > 0)
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#endif
                 serve_lane();
             });
             if (ahead_mode > 0) pf_th = std::thread([this] { prefetch_loop(); });
@@ -6451,7 +6535,10 @@ struct Model::Impl {
                                  "(DS4_COPY_HUGETLB=0 keeps the ordinary arena)\n", (double) pool_free / 1e9, all / 1e9);
         bool arena_all_huge = huge_arena;   // (every chunk really from the pool: the pin below needs that)
         const double pool = huge_arena ? (double) pool_free : 0.0;
-        const double can = std::min(avail == ~uint64_t{0} ? 1e300 : std::max(0.0, (double) avail - (double) kRamMargin) + pool,
+        const double ram_margin = std::getenv("DS4_RAM_MARGIN_GB")
+                                      ? std::max(2.0, std::atof(std::getenv("DS4_RAM_MARGIN_GB"))) * (double) (1ull << 30)
+                                      : (double) kRamMargin;
+        const double can = std::min(avail == ~uint64_t{0} ? 1e300 : std::max(0.0, (double) avail - ram_margin) + pool,
                                     commit_room());
         // (auto: none - copies that all fit were measured no faster than the page cache: the CPU lane's rows are
         // compute-bound, ~46 GB/s from either on 2 Xeon sockets, NUMA parts included; a part copied cost decode speed
@@ -7596,7 +7683,8 @@ struct Model::Impl {
             }
             int nw = (int) v.size();
             if (o.cpu_threads > 0) nw = std::max(X == 0 ? 0 : 1, std::min(nw, o.cpu_threads / NH - (X == 0 ? 1 : 0)));
-            const bool skip_pin = (NH == 1 && cgroup_cpu_quota() > 0 && std::getenv("DS4_FORCE_PIN") == nullptr);
+            const bool no_pin = std::getenv("DS4_NO_PIN") != nullptr && std::atoi(std::getenv("DS4_NO_PIN")) != 0;
+            const bool skip_pin = no_pin || (NH == 1 && cgroup_cpu_quota() > 0 && std::getenv("DS4_FORCE_PIN") == nullptr);
             out.push_back(std::make_unique<Pool>(nw, skip_pin ? std::vector<int>{} : v, 20000));   // spin through a token's layers (20 ms)
         }
         return out;
@@ -14259,7 +14347,9 @@ struct Model::Impl {
         if (n_logits <= 0) return true;
         const int t0 = T - n_logits;
         hc_pre_norm(d.h + (size_t) t0 * H * D, d.pre + (size_t) t0 * 8, d.norm_w, D, H, n_logits, g.eps, d.x, d.st);
-        return head_share(d, d.mi, d.x, n_logits, err);
+        const bool ok = head_share(d, d.mi, d.x, n_logits, err);
+        fine_mark(d, 18);
+        return ok;
     }
 
     // the DSpark drafter's taps: the streams' mean entering target layer il, on device d (after the last seeding read
@@ -14320,6 +14410,8 @@ struct Model::Impl {
         wplan.nrow = 0;
         plan_window(p0, T, wplan);
         prof_window = prof_on && T == 1;
+        fine_window = fine_on && T == 1;
+        fine_tok_t0 = fine_window ? now_ms() : 0.0;
         n_logits = std::min(logits_rows, T);
         const double tl = now_ms();
         if (par) {
@@ -14336,6 +14428,7 @@ struct Model::Impl {
         CK(cudaStreamSynchronize(d.st));
         st.head_ms += now_ms() - th;
         prof_collect();
+        fine_collect();
         pos += T;
         st.tokens += T;
         cache_tick(T);
@@ -14913,6 +15006,7 @@ struct Model::Impl {
                          hv.size() - (size_t) nzv - (size_t) nf, nf, mx, hv[0], hv.size() > 1 ? hv[1] : 0.0f, firstnan, lastnan);
         }
         prof_mark(d, 0);
+        fine_mark(d, 0);
         // Engram
         if (l.eg >= 0) {
             const int cols = (pk.eg_ngram - 1) * pk.eg_heads, ehd = pk.eg_hd;
@@ -14951,6 +15045,7 @@ struct Model::Impl {
             engram_gate(d.h, d.eg_kv, l.eg_w, H, D, T, g.eps, s);
             dump_sub(d, "eg_h", l.il, p0, T, d.h, (size_t) T * H * D * 4);
             if (ds4_dbg("DS4_DBG_EG")) dbg_nf("h_after_gate", l.il, d.h, (size_t) T * H * D);
+            fine_mark(d, 1);
         }
         dump_sub(d, "h_in", l.il, p0, T, d.h, (size_t) T * H * D * 4);
         dump_sub(d, "ring_in", l.il, p0, T, l.win, (size_t) g.win * kv_row_bytes(kKvFp8, HD));
@@ -14958,15 +15053,16 @@ struct Model::Impl {
 #if defined(STRATA_METAL)
         hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hca_scale, l.hca_base, H,
                      g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, s);
+        hc_pre_norm(d.h, d.pre, l.attn_norm, D, H, T, g.eps, d.x, s);
 #else
-        hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps,
-                     d.a_pre, d.a_post, d.a_comb, s);
+        hc_mix_split_pre_norm(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hca_scale, l.hca_base, H,
+                              g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, d.pre, l.attn_norm, D, d.x, s);
 #endif
         dump_sub(d, "a_mix", l.il, p0, T, d.mix, (size_t) T * 32 * 4);
         dump_sub(d, "a_pre", l.il, p0, T, d.a_pre, (size_t) T * 8 * 4);
         dump_sub(d, "a_post", l.il, p0, T, d.a_post, (size_t) T * 8 * 4);
         dump_sub(d, "a_comb", l.il, p0, T, d.a_comb, (size_t) T * 64 * 4);
-        hc_pre_norm(d.h, d.pre, l.attn_norm, D, H, T, g.eps, d.x, s);
+        fine_mark(d, 2);
         dump_sub(d, "pre_in", l.il, p0, T, d.pre, (size_t) T * 8 * 4);
         dump_sub(d, "attn_x", l.il, p0, T, d.x, (size_t) T * D * 4);
         {
@@ -14984,6 +15080,7 @@ struct Model::Impl {
         fq.w = l.q_norm;
         fq.eps = g.eps;
         finish(d.qr, T, g.q_lora, g.q_lora, fq, s);
+        fine_mark(d, 3);
         dump_sub(d, "qr", l.il, p0, T, d.qr, (size_t) T * g.q_lora * 4);
         if (NHL > 0) {
             if (!mv(d, {job(l.wq_b, d.qr, d.q, T, g.q_lora, HQ)}, err)) return false;
@@ -14998,6 +15095,7 @@ struct Model::Impl {
                     fr.pos = (int) wp.rpos[t];
                     finish(d.q + (size_t) t * HQ, NHL, HD, HD, fr, s);
                 }
+            fine_mark(d, 4);
         }
         if (NHL > 0) dump_sub(d, "q", l.il, p0, T, d.q, (size_t) T * HQ * 4);
         if (wp.nrow == 0) {
@@ -15012,20 +15110,25 @@ struct Model::Impl {
             }
             if (!multi_put(l, mi, d, wp, err)) return false;
         }
+        fine_mark(d, 5);
         if (NHL > 0) {
             x3::MvJob j[16];
             const int per = HQ / OG;
             for (int gi = 0; gi < OG; ++gi)
                 j[gi] = job(l.wo_a[gi], d.o + (size_t) gi * per, d.oa + (size_t) gi * g.o_lora, T, HQ, (size_t) OG * g.o_lora);
             if (!mv_n(d, j, OG, err)) return false;
+            fine_mark(d, 6);
             if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
+            fine_mark(d, 7);
             apply_lora_wo_b(l, d.oa, d.ao, T, OG * g.o_lora, D, s, d.lora_part);
+            fine_mark(d, 8);
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
         dump_sub(d, "ao", l.il, p0, T, d.ao, (size_t) T * D * 4);
         if (nm > 1) allreduce(d.ao, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
         apply_dir_wo_b(l, d.ao, T, D, s);
         hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
+        fine_mark(d, 9);
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
         dump_sub(d, "h_attn", l.il, p0, T, d.h, (size_t) T * H * D * 4);
         prof_mark(d, 1);
@@ -15033,11 +15136,12 @@ struct Model::Impl {
 #if defined(STRATA_METAL)
         hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hcf_scale, l.hcf_base, H,
                      g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, s);
-#else
-        hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps,
-                     d.f_pre, d.f_post, d.f_comb, s);
-#endif
         hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
+#else
+        hc_mix_split_pre_norm(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hcf_scale, l.hcf_base, H,
+                              g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, d.a_pre, l.ffn_norm, D, d.x, s);
+#endif
+        fine_mark(d, 10);
         dump_sub(d, "f_pre", l.il, p0, T, d.f_pre, (size_t) T * 8 * 4);
         dump_sub(d, "f_post", l.il, p0, T, d.f_post, (size_t) T * 8 * 4);
         dump_sub(d, "f_comb", l.il, p0, T, d.f_comb, (size_t) T * 64 * 4);
@@ -15064,11 +15168,15 @@ struct Model::Impl {
             route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
                           d.plan_ptr, lead ? reqs + slot : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, na[0],
                           na[1]);
+            fine_mark(d, 11);
             if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
             swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
+            fine_mark(d, 12);
             if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
+            fine_mark(d, 13);
             apply_lora_s2(l, d.sh, d.sh_out, T, FF, D, s, d.lora_part);
             apply_dir_s2(l, d.sh_out, T, D, s);
+            fine_mark(d, 14);
             prof_mark(d, 2);
             const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
             if (T == 1 && moe_token_path) {
@@ -15102,6 +15210,7 @@ struct Model::Impl {
                 else x3::moe_gate_up(ma, d.x, d.xg, s);
                 const double m1 = tlog2 ? now_ms() : 0.0;
                 prof_mark(d, 3);
+                fine_mark(d, 15);
                 // the PCIe lane (a layer that streams): the experts the host reads for it pulled into this GPU's slots as
                 // they land, into the plan, their gate / up - all while the CPU lane computes - their down with the VRAM
                 // ones' below
@@ -15117,6 +15226,7 @@ struct Model::Impl {
                 if (lead) wait_seq(&resps[slot].seq, sq, s);
                 const double m2 = tlog2 ? now_ms() : 0.0;
                 prof_mark(d, 4);
+                fine_mark(d, 16);
                 if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
                 else x3::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
                 if (tlog2) { t_moe_gu += m1 - m0; t_moe_wait += m2 - m1; t_moe_dn += now_ms() - m2; ++t_moe_n; }
@@ -15174,6 +15284,7 @@ struct Model::Impl {
             std::swap(d.h, d.h2);
             CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
             prof_mark(d, 5);
+            fine_mark(d, 17);
             return true;
         }
         if (nm > 1) {

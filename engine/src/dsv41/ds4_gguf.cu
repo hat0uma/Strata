@@ -429,20 +429,67 @@ __device__ __forceinline__ uint32_t mx_words_g(const uint8_t* __restrict__ p, ui
     q = make_uint4(w[0], w[1], w[2], w[3]);
     return p[0];
 }
-// Q8_0 block i of a stage (34-byte blocks): its scale, its 32 int8 as 8 words
+// Q8_0 block i of a stage (34-byte blocks): its scale, its 32 int8 as 8 words.
+// Since 34*i is always even, even i has 2-byte offset after d (8 funnelshifts) and odd i has 0-byte offset (0 funnelshifts).
 __device__ __forceinline__ float q8_words_s(const uint32_t* st, int i, int* v) {
-    const int o = 34 * i, w = o >> 2, sh = (o & 3) * 8;
-    uint32_t a[9];
+    const int o = 34 * i, w = o >> 2;
+    if ((i & 1) == 0) {
+        uint32_t a[9];
 #pragma unroll
-    for (int j = 0; j < 9; ++j) a[j] = st[w + j];
-    uint32_t sw[9];
+        for (int j = 0; j < 9; ++j) a[j] = st[w + j];
 #pragma unroll
-    for (int j = 0; j < 8; ++j) sw[j] = __funnelshift_r(a[j], a[j + 1], sh);
-    sw[8] = a[8] >> sh;
+        for (int j = 0; j < 8; ++j) v[j] = (int) __funnelshift_r(a[j], a[j + 1], 16);
+        return __half2float(__ushort_as_half((uint16_t) (a[0] & 0xffffu)));
+    } else {
+        const uint32_t a0 = st[w];
 #pragma unroll
-    for (int j = 0; j < 8; ++j) v[j] = (int) __funnelshift_r(sw[j], sw[j + 1], 16);
-    return __half2float(__ushort_as_half((uint16_t) (sw[0] & 0xffffu)));
+        for (int j = 0; j < 8; ++j) v[j] = (int) st[w + 1 + j];
+        return __half2float(__ushort_as_half((uint16_t) (a0 >> 16)));
+    }
 }
+
+struct FetchQ8 {
+    uint4 r4[3];
+    uint32_t r1[9];
+    int n = 0;
+    bool use4 = false;
+    __device__ __forceinline__ void load(const uint8_t* row, int b0, int nbk) {
+        const uint8_t* p = row + (size_t) b0 * kQ8Bytes;
+        const int lane = (int) (threadIdx.x & 31);
+        n = nbk * kQ8Bytes / 4;
+        use4 = (nbk == 32) && (((uintptr_t) p & 15u) == 0);
+        if (use4) {
+            const uint4* src4 = (const uint4*) p;
+            r4[0] = src4[lane];
+            r4[1] = src4[lane + 32];
+            if (lane < 4) r4[2] = src4[lane + 64];
+        } else {
+            const uint32_t* src = (const uint32_t*) p;
+#pragma unroll
+            for (int j = 0; j < 9; ++j) {
+                const int i = lane + 32 * j;
+                r1[j] = i < n ? src[i] : 0u;
+            }
+        }
+    }
+    __device__ __forceinline__ void store(uint32_t* st) const {
+        const int lane = (int) (threadIdx.x & 31);
+        __syncwarp();
+        if (use4) {
+            uint4* dst4 = (uint4*) st;
+            dst4[lane] = r4[0];
+            dst4[lane + 32] = r4[1];
+            if (lane < 4) dst4[lane + 64] = r4[2];
+        } else {
+#pragma unroll
+            for (int j = 0; j < 9; ++j) {
+                const int i = lane + 32 * j;
+                if (i < n) st[i] = r1[j];
+            }
+        }
+        __syncwarp();
+    }
+};
 __device__ __forceinline__ float q8_words_g(const uint8_t* __restrict__ p, int* v) {
 #pragma unroll
     for (int j = 0; j < 8; ++j)
@@ -464,7 +511,7 @@ __global__ void __launch_bounds__(kThreads) q8_mv_kernel(const BfJobs J) {
     float acc[NC];
 #pragma unroll
     for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
-    Fetch<kQ8Bytes> F;
+    FetchQ8 F;
     if (ST) F.load(w, 0, min(32, nb));
     for (int b0 = 0; b0 < nb; b0 += 32) {
         const int nbk = min(32, nb - b0), kb = b0 + lane;

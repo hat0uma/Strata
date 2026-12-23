@@ -66,6 +66,10 @@ void hc_mix(const float* h, const float* fn, int hcdim, int n_mix, int T, float 
 void hc_mix_split(const float* h, const float* fn, int hcdim, int n_mix, int T, float eps, float* mixes, unsigned* cnt,
                   const float* scale, const float* base, int hc, int iters, float hc_eps, float* pre, float* post,
                   float* comb, cudaStream_t s);
+void hc_mix_split_pre_norm(const float* h, const float* fn, int hcdim, int n_mix, int T, float eps, float* mixes,
+                           unsigned* cnt, const float* scale, const float* base, int hc, int iters, float hc_eps,
+                           float* pre, float* post, float* comb, const float* pre_in, const float* norm_w, int dim,
+                           float* x, cudaStream_t s);
 void hc_split(const float* mixes, const float* scale, const float* base, int hc, int iters, float hc_eps, int T,
               float* pre, float* post, float* comb, cudaStream_t s);
 /// the same two in one dispatch (the Metal kernel ds4_hc_mix_split); the CUDA path calls hc_mix then hc_split.
