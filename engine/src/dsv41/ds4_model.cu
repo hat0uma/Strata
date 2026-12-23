@@ -730,6 +730,7 @@ struct Dev {
           *freqs_win = nullptr, *freqs_comp = nullptr, *xe = nullptr, *xg = nullptr, *xu = nullptr, *xhh = nullptr,
           *ed = nullptr;
     float* glog_a = nullptr;   // lookahead: the next two layers' gate logits on this layer's FFN input (rows 1024 apart)
+    float* lora_part = nullptr; // [16 * 8 * 32] multi-block LoRA decode scratch
     int *ridx = nullptr, *topk = nullptr, *cand = nullptr, *tok = nullptr;
     unsigned long long* plan_ptr = nullptr;           // the decode path's VRAM experts (0: on the CPU lane)
     uint8_t* eg_rows = nullptr;
@@ -973,7 +974,8 @@ struct Layer {
           *hcf_fn = nullptr, *hcf_scale = nullptr, *hcf_base = nullptr, *gate_bias = nullptr, *eg_w = nullptr,
           *gate_bias_vl = nullptr;   // (the image tokens' routing bias, with the vision tower)
     uint16_t* i_wproj = nullptr;
-    float* gate_w = nullptr;   // the router's weights, F32 (DeepSeek's inference computes the gate in F32)
+    float* gate_w = nullptr;        // the router's weights, F32 (fallback when pack stores non-BF16 router)
+    uint16_t* gate_w_bf16 = nullptr; // native BF16 router weights (bit-exact F32 decode, 50% less VRAM & BW)
     uint8_t* win = nullptr;                     // [win] rows of kKvFp8 (kv_row_bytes)
     float *c_kv = nullptr, *c_score = nullptr;  // the compressor's partial group (ratio > 1)
     // a run of chunks' states on the way (feed_mark, feed_marks): the ring and the partial group as they were before a
@@ -2447,6 +2449,18 @@ struct Model::Impl {
         CK(cudaMemcpy(p, v.data(), n * 4, cudaMemcpyHostToDevice));
         return true;
     }
+    // Router gate weight: keep native BF16 on device (bit-exact F32 arithmetic, half VRAM & bandwidth) unless DS4_GATE_F32=1.
+    bool gate_load(Dev& d, const std::string& name, float*& pf32, uint16_t*& pbf16, std::string& err, size_t* acct, size_t want) {
+        static const bool force_f32 = std::getenv("DS4_GATE_F32") != nullptr && std::atoi(std::getenv("DS4_GATE_F32")) != 0;
+        const Tensor* t = pk.get(name);
+#if !defined(STRATA_METAL)
+        if (!force_f32 && t != nullptr && t->dtype == "BF16" && t->bytes == want * 2) {
+            if (!dalloc(d, pbf16, want, err, acct)) return false;
+            return upload(d, *t, pbf16, err);
+        }
+#endif
+        return f32(d, name, pf32, err, acct, want);
+    }
     bool f16raw(Dev& d, const std::string& name, uint16_t*& p, std::string& err, size_t* acct) {
         const Tensor* t = pk.get(name);
         if (t != nullptr && (t->dtype == "F32" || t->dtype == "BF16" || t->dtype == "Q8_0")) {   // (a GGUF's)
@@ -3418,6 +3432,7 @@ struct Model::Impl {
                       dalloc(d, d.a_comb, W * 64, err) && dalloc(d, d.f_pre, W * 8, err) &&
                       dalloc(d, d.f_post, W * 8, err) && dalloc(d, d.f_comb, W * 64, err) && dalloc(d, d.pre, W * 8, err) &&
                       dalloc(d, d.glog, W * 1024, err) && dalloc(d, d.glog_a, 2 * W * 1024, err) &&
+                      dalloc(d, d.lora_part, 16 * 8 * 32, err) &&
                       dalloc(d, d.rw, W * kPicks, err) &&
                       dalloc(d, d.ridx, W * kPicks, err) && dalloc(d, d.ridx_a, 2 * kPicks, err) && dalloc(d, d.rw_a, 2 * kPicks, err) &&
                       dalloc(d, d.moe_out, W * D, err) &&
@@ -4157,10 +4172,11 @@ struct Model::Impl {
         return buf;
     }
 
-    void apply_lora_wo_b(const Layer& l, const float* x, float* y, int T, int K, int D, cudaStream_t s) const {
+    void apply_lora_wo_b(const Layer& l, const float* x, float* y, int T, int K, int D, cudaStream_t s,
+                         float* scratch = nullptr) const {
         if (!l.mtp && l.wo_b_lora_r > 0 && adapter_scale != 0.0f) {
             lora_add(y, x, l.wo_b_lora_A, l.wo_b_lora_BT, T, K, D, l.wo_b_lora_r,
-                     adapter_scale * l.wo_b_lora_alpha, s);
+                     adapter_scale * l.wo_b_lora_alpha, s, scratch);
         }
     }
     void apply_dir_wo_b(const Layer& l, float* y, int T, int D, cudaStream_t s) const {
@@ -4168,11 +4184,16 @@ struct Model::Impl {
             dir_project(y, l.wo_b_dir_BT, l.wo_b_dir_str, T, D, l.wo_b_dir_r, adapter_scale, s);
         }
     }
-    void apply_lora_s2(const Layer& l, const float* x, float* y, int T, int K, int D, cudaStream_t s) const {
+    void apply_lora_s2(const Layer& l, const float* x, float* y, int T, int K, int D, cudaStream_t s,
+                       float* scratch = nullptr) const {
         if (!l.mtp && l.s2_lora_r > 0 && adapter_scale != 0.0f) {
             lora_add(y, x, l.s2_lora_A, l.s2_lora_BT, T, K, D, l.s2_lora_r,
-                     adapter_scale * l.s2_lora_alpha, s);
+                     adapter_scale * l.s2_lora_alpha, s, scratch);
         }
+    }
+    void run_gate(const Layer& l, const float* x, int T, float* glog, cudaStream_t s) const {
+        if (l.gate_w_bf16 != nullptr) gemv_bf16(l.gate_w_bf16, x, l.n_exp, g.dim, T, glog, 1024, s);
+        else gemv_f32(l.gate_w, x, l.n_exp, g.dim, T, glog, 1024, s);
     }
     void apply_dir_s2(const Layer& l, float* y, int T, int D, cudaStream_t s) const {
         if (!l.mtp && l.s2_dir_r > 0 && adapter_scale != 0.0f) {
@@ -5556,7 +5577,7 @@ struct Model::Impl {
                       f32(d, P + "hc_attn_base", l.hca_base, err, acct) && f32(d, P + "hc_ffn_fn", l.hcf_fn, err, acct) &&
                       f32(d, P + "hc_ffn_scale", l.hcf_scale, err, acct) &&
                       f32(d, P + "hc_ffn_base", l.hcf_base, err, acct) &&
-                      f32(d, P + "ffn.gate.weight", l.gate_w, err, acct, (size_t) l.n_exp * g.dim) &&
+                      gate_load(d, P + "ffn.gate.weight", l.gate_w, l.gate_w_bf16, err, acct, (size_t) l.n_exp * g.dim) &&
                       f32(d, P + "ffn.gate.bias", l.gate_bias, err, acct, (size_t) l.n_exp) &&
                       (l.mtp || img_tok < 0 || pk.get(P + "ffn.gate.bias_vl") == nullptr ||
                        f32(d, P + "ffn.gate.bias_vl", l.gate_bias_vl, err, acct, (size_t) l.n_exp)) &&
@@ -6621,11 +6642,15 @@ struct Model::Impl {
                         }
                 if (NH == 1) {
                     std::vector<double> need(nc, 0.0);
-                    for (const Layer& l : L)
+                    for (const Layer& l : L) {
+                        double lsum = 0.0;
+                        for (int e = 0; e < l.n_exp; ++e) lsum += (double) prof[(size_t) l.il * g.n_exp + e];
+                        const double inv = lsum > 0.0 ? 1.0 / lsum : 0.0;
                         for (int e = 0; e < l.n_exp && !l.ram.empty(); ++e)
                             if (l.ram[(size_t) e] >= 0 && chunk_of[(size_t) l.ram[(size_t) e]] >= 0)
                                 need[(size_t) chunk_of[(size_t) l.ram[(size_t) e]]] +=
-                                    (double) prof[(size_t) l.il * g.n_exp + e];
+                                    (double) prof[(size_t) l.il * g.n_exp + e] * inv;
+                    }
                     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
                         return need[a] / (double) ram_chunk_bytes[a] > need[b] / (double) ram_chunk_bytes[b];
                     });
@@ -6839,10 +6864,15 @@ struct Model::Impl {
                 }
         if (pin_by_need()) {
             std::vector<double> need(nc, 0.0);
-            for (const Layer& l : L)
+            for (const Layer& l : L) {
+                double lsum = 0.0;
+                for (int e = 0; e < l.n_exp; ++e) lsum += (double) prof[(size_t) l.il * g.n_exp + e];
+                const double inv = lsum > 0.0 ? 1.0 / lsum : 0.0;
                 for (int e = 0; e < l.n_exp && !l.ram.empty(); ++e)
                     if (l.ram[(size_t) e] >= 0 && chunk_of[(size_t) l.ram[(size_t) e]] >= 0)
-                        need[(size_t) chunk_of[(size_t) l.ram[(size_t) e]]] += (double) prof[(size_t) l.il * g.n_exp + e];
+                        need[(size_t) chunk_of[(size_t) l.ram[(size_t) e]]] +=
+                            (double) prof[(size_t) l.il * g.n_exp + e] * inv;
+            }
             std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) {
                 return need[x] / (double) ram_chunk_bytes[x] > need[y] / (double) ram_chunk_bytes[y];
             });
@@ -8965,9 +8995,9 @@ struct Model::Impl {
             std::fflush(stderr);
             std::abort();
         }
-        // Finer 32-row blocks for Q1_0 LUT eliminate tail load imbalance across cores on 1-4 missed experts.
-        const int RB_G = (fm.tg == gg::kTypeQ1_0) ? 32 : 64;
-        const int RB_D = (fm.td == gg::kTypeQ1_0) ? 32 : 64;
+        // Finer 32-row blocks across all CPU-lane IQ/Q1_0 formats eliminate heterogeneous P+E core tail imbalance.
+        const int RB_G = 32;
+        const int RB_D = 32;
         const int GB = (FFh + RB_G - 1) / RB_G, DB = (Eh + RB_D - 1) / RB_D;
         static double t_pre = 0, t_q1 = 0, t_r1 = 0, t_q2 = 0, t_r2 = 0; static long n_calls = 0; static bool reg = false;
         if (ds4_dbg("DS4_CPU_LOG") && !reg) { reg = true; std::atexit([] { std::fprintf(stderr, "cpu_experts_iq phases (ms over %ld calls): prefetch %.1f, quant1 %.1f, gate_up %.1f, quant2 %.1f, down %.1f\n", n_calls, t_pre, t_q1, t_r1, t_q2, t_r2); }); }
@@ -9069,13 +9099,13 @@ struct Model::Impl {
             int hq_slots[kSlots];
             for (const Ent& en : ents)
                 for (int i = 0; i < en.n; ++i) hq_slots[n_hq++] = en.slot0 + i;
-            if (n_hq >= 2 && dn_q10 && !pools.empty()) {
+            if (n_hq >= 2 && !pools.empty()) {
                 // Run once on pool 0 only (avoids duplicate writes and cross-socket cache-line ping-pong when NH > 1).
                 auto fq0 = [&](int j) {
                     const int sl = hq_slots[j];
                     uint8_t* hdst = aq + (size_t) (kWin + sl) * E * 4;
                     gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) sl * FF, FF, hdst);
-                    gg::q10_prepare_act_lut(hdst, FF, lut_base + (size_t) (kWin + sl) * lut_stride);
+                    if (dn_q10) gg::q10_prepare_act_lut(hdst, FF, lut_base + (size_t) (kWin + sl) * lut_stride);
                 };
                 pools[0]->run(n_hq, fq0);
             } else {
@@ -10165,7 +10195,7 @@ struct Model::Impl {
         const int j = l0.il + a, end = l0.mtp ? g.nl + g.n_mtp : g.nl;
         if (j >= end || j >= (int) L.size()) return nullptr;
         const Layer& n = L[(size_t) j];
-        if (n.dev != l0.dev || n.mtp != l0.mtp || n.lay.fmt != gg::kFmtMXFP4 || n.gate_w == nullptr || n.n_exp > 1024 ||
+        if (n.dev != l0.dev || n.mtp != l0.mtp || n.lay.fmt != gg::kFmtMXFP4 || (n.gate_w == nullptr && n.gate_w_bf16 == nullptr) || n.n_exp > 1024 ||
             (int) n.slot.size() < n.n_exp)
             return nullptr;
         for (int e = 0; e < n.n_exp; ++e)
@@ -12497,7 +12527,28 @@ struct Model::Impl {
 #endif
         hc_pre_norm(c.h, c.a_pre, l.ffn_norm, D, H, T, g.eps, c.x, s);
         x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
-        gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, s);   // (F32 x: the token path's bits)
+        {
+            static const bool router_gemv = std::getenv("DS4_ROUTER_GEMV") != nullptr && std::atoi(std::getenv("DS4_ROUTER_GEMV")) != 0;
+#if !defined(STRATA_METAL)
+            const bool can_sgemm = !router_gemv && c.blas != nullptr && T >= 16 &&
+                                   (l.gate_w != nullptr || (l.gate_w_bf16 != nullptr && c.w16_elems * 2 >= (size_t) l.n_exp * D * 4));
+            if (can_sgemm) {
+                const float* gw = l.gate_w;
+                if (gw == nullptr) {
+                    bf16_to_f32(l.gate_w_bf16, (float*) c.w16, (size_t) l.n_exp * D, s);
+                    gw = (const float*) c.w16;
+                }
+                const float one = 1.0f, zero = 0.0f;
+                if (cublasSgemm(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, l.n_exp, T, D, &one, gw, D, c.x, D, &zero, c.glog, 1024) != CUBLAS_STATUS_SUCCESS) {
+                    err = "cublasSgemm (router)";
+                    return false;
+                }
+            } else
+#endif
+            {
+                run_gate(l, c.x, T, c.glog, s);
+            }
+        }
         for (int r0 = 0; r0 < T; r0 += kVlRows) {   // (route()'s image bits cover kVlRows rows a call)
             const int nr = std::min(kVlRows, T - r0);
             VlBits vb;
@@ -12595,12 +12646,18 @@ struct Model::Impl {
                 }
         }
         if (mi == 0) {   // the profile (the CPU lane's experts: by the plan's order)
+            // Downweight prefill picks relative to decode picks so long system-prompt prefills do not swamp decode
+            // expert placement in expert-profile.bin (DS4_PROF_PREFILL_DIV=1 restores 1:1; 0 skips prefill counts).
+            static const int pf_div = [] {
+                const char* v = std::getenv("DS4_PROF_PREFILL_DIV");
+                return v != nullptr ? std::max(0, std::atoi(v)) : 16;
+            }();
             uint32_t* pr = prof.data() + (size_t) l.il * g.n_exp;
             int n_picked = 0;
             for (int e = 0; e < l.n_exp; ++e) {
                 const int v = L0.vs_pin[e];
                 const int cnt = b[(size_t) v + 1] - b[(size_t) v];
-                pr[e] += (uint32_t) cnt;
+                if (pf_div > 0 && cnt > 0) pr[e] += (uint32_t) ((cnt + pf_div - 1) / pf_div);
                 if (cnt > 0) {   // (the expert cache learns from a chunked prompt as from windows: heat, and the CPU lane's hits)
                     ++n_picked;
                     l.heat[(size_t) e] += (float) cnt;
@@ -14962,7 +15019,7 @@ struct Model::Impl {
                 j[gi] = job(l.wo_a[gi], d.o + (size_t) gi * per, d.oa + (size_t) gi * g.o_lora, T, HQ, (size_t) OG * g.o_lora);
             if (!mv_n(d, j, OG, err)) return false;
             if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
-            apply_lora_wo_b(l, d.oa, d.ao, T, OG * g.o_lora, D, s);
+            apply_lora_wo_b(l, d.oa, d.ao, T, OG * g.o_lora, D, s, d.lora_part);
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
         dump_sub(d, "ao", l.il, p0, T, d.ao, (size_t) T * D * 4);
         if (nm > 1) allreduce(d.ao, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
@@ -14989,7 +15046,7 @@ struct Model::Impl {
             // the routing goes to the service thread through the mailbox (a group's lead publishes it, the members
             // make the same plan) while the device runs the shared expert and the VRAM experts (from the plan the
             // router made), and waits for the answer only before the experts' sum
-            gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
+            run_gate(l, d.x, T, d.glog, s);
             const unsigned sq = wp.seq[l.il];
             const int slot = (int) (sq % kRing);
             const bool lead = mi == 0;
@@ -14999,8 +15056,8 @@ struct Model::Impl {
                 if (nx == nullptr) break;
                 const int m = a == 1 ? std::max(1, std::min(kAhead1, nx->k_exp + ahead_extra)) : std::min(kPicks, nx->k_exp);
                 float* gl = d.glog_a + (size_t) (a - 1) * kWin * 1024;
-                gemv_f32(nx->gate_w, d.x, nx->n_exp, D, T, gl, 1024, s);   // (normed with the next layer's FFN
-                                                                         // weights instead: the same hit rate)
+                run_gate(*nx, d.x, T, gl, s);   // (normed with the next layer's FFN
+                                                // weights instead: the same hit rate)
                 route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, reqs + slot, (a - 1) * kAhead1, s);
                 na[a - 1] = m;
             }
@@ -15010,7 +15067,7 @@ struct Model::Impl {
             if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
             swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
             if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
-            apply_lora_s2(l, d.sh, d.sh_out, T, FF, D, s);
+            apply_lora_s2(l, d.sh, d.sh_out, T, FF, D, s, d.lora_part);
             apply_dir_s2(l, d.sh_out, T, D, s);
             prof_mark(d, 2);
             const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
@@ -15129,13 +15186,13 @@ struct Model::Impl {
         static const bool metal_gpu_only = std::getenv("DS4_METAL_NO_GPU_ONLY") == nullptr;
         if (metal_gpu_only && l.n_vram == l.n_exp && l.lay.fmt == gg::kFmtMXFP4 && l.vram_tab != nullptr &&
             dump_s == nullptr && !ds4_dbg("DS4_PHASES") && !ds4_dbg("DS4_DBG_MOE")) {
-            gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
+            run_gate(l, d.x, T, d.glog, s);
             route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
                           d.plan_ptr, nullptr, 0u, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, 0, 0);
             if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
             swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
             if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
-            apply_lora_s2(l, d.sh, d.sh_out, T, FF, D, s);
+            apply_lora_s2(l, d.sh, d.sh_out, T, FF, D, s, d.lora_part);
             apply_dir_s2(l, d.sh_out, T, D, s);
             if (T == 1) {
                 x3::MoeArgs ma;
@@ -15198,7 +15255,7 @@ struct Model::Impl {
         static const bool phases = ds4_dbg("DS4_PHASES");   // debugging: where a decode layer's host time goes
         static double ph[8] = {0}, ph_prev = 0; static long ph_n = 0;
         const double ph0 = phases ? now_ms() : 0.0;
-        gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
+        run_gate(l, d.x, T, d.glog, s);
         VlBits vb = {};
         vb.w[0] = l.mtp ? 0u : wp.vl;
         route(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, d.ridx, d.rw, s, l.gate_bias_vl,
@@ -15216,8 +15273,8 @@ struct Model::Impl {
                 const int il = l.il + a;
                 if (il >= g.nl) break;
                 const Layer& nx = L[(size_t) il];
-                if (nx.nm != 1 || nx.lay.fmt != gg::kFmtMXFP4 || nx.gate_bias == nullptr || nx.gate_w == nullptr) break;
-                gemv_f32(nx.gate_w, d.x, nx.n_exp, D, 1, d.glog_a + (size_t) (a - 1) * kWin * 1024, 1024, s);
+                if (nx.nm != 1 || nx.lay.fmt != gg::kFmtMXFP4 || nx.gate_bias == nullptr || (nx.gate_w == nullptr && nx.gate_w_bf16 == nullptr)) break;
+                run_gate(nx, d.x, 1, d.glog_a + (size_t) (a - 1) * kWin * 1024, s);
                 route(d.glog_a + (size_t) (a - 1) * kWin * 1024, nx.gate_bias, nx.n_exp, nx.k_exp, 1, g.route_scale, d.ridx_a + (a - 1) * kPicks,
                       d.rw_a + (a - 1) * kPicks, s, nullptr, nullptr);
                 CK(cudaMemcpyAsync(h_idx_a + (a - 1) * kPicks, d.ridx_a + (a - 1) * kPicks, (size_t) kPicks * 4, cudaMemcpyDeviceToHost, s));
@@ -15231,7 +15288,7 @@ struct Model::Impl {
         swiglu(d.sg, d.su, T * g.ff, g.lim, d.sh, s);
         if (ds4_dbg("DS4_DBG_MOE")) dbg_nf("sh", l.il, d.sh, (size_t) T * g.ff);
         if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, g.ff, D)}, err)) return false;
-        apply_lora_s2(l, d.sh, d.sh_out, T, g.ff, D, s);
+        apply_lora_s2(l, d.sh, d.sh_out, T, g.ff, D, s, d.lora_part);
         apply_dir_s2(l, d.sh_out, T, D, s);
         const double tw = now_ms();
         CK(cudaEventSynchronize(d.ev));

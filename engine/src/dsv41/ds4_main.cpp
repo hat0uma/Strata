@@ -482,6 +482,7 @@ struct Req {
     int pen_n = 0;
     float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
     std::string file;   // GENI: the pictures
+    bool no_ckpt = false;
     std::vector<int> ids;
 };
 
@@ -628,6 +629,7 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "penalty_repeat") r.pen_repeat = std::strtof(v.c_str(), nullptr);
         else if (k == "penalty_freq") r.pen_freq = std::strtof(v.c_str(), nullptr);
         else if (k == "penalty_present") r.pen_present = std::strtof(v.c_str(), nullptr);
+        else if (k == "ckpt") r.no_ckpt = std::atoi(v.c_str()) == 0;
         else if (k == "rid") r.rid = std::atoll(v.c_str());
     }
     return !r.ids.empty() && (!geni || !r.file.empty());
@@ -1133,6 +1135,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         size_t done = 0;         // the prompt's tokens in the state so far
         size_t next_pp = 0;      // (the next PP line's)
         bool continued = false;  // (the conversation goes on - its anchor stays)
+        bool no_ckpt = false;    // (ckpt=0: one-shot call; do not advance conversation checkpoints)
         std::vector<Pic> pics;
         std::vector<strata::ds4::MarkAt> cuts;   // the restore points the read stops at (ds4_marks.hpp)
         size_t next_cut = 0;                     // (the next of them)
@@ -1309,12 +1312,18 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // feeds, --parallel's between pieces) and goes back to the state before this prompt - kept here first, in
         // checkpoint 1, which the prompt's own end overwrites as before - so the next request still shares the
         // conversation up to it
-        if (from > 0 && from < total) m.checkpoint(1);
+        if (from > 0 && from < total) {
+            m.checkpoint(1);
+            // Preserve the exact pre-branch position (e.g. before a short follow-up suggestion extends the state)
+            // so the next user turn can rewind back to `from` in <1 ms instead of re-prefilling from token 0.
+            m.mark(false);
+        }
         if (!cuts.empty() && cuts[0].pos == (int64_t) from) m.mark(cuts[next_cut++].shared);   // (the state as it is)
         P.from = from;
         P.done = from;
         P.next_pp = from + 64;
         P.continued = continued;
+        P.no_ckpt = r.no_ckpt;
         return true;
     };
     // the prompt's next `piece` tokens (or the rest): PP lines every 64 tokens, restore points kept on the way, the last
@@ -1466,8 +1475,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     };
     const auto prompt_end = [&](Prompt& P) {
         held = std::move(P.pics);
-        m.checkpoint(0);
-        if (!P.continued && slot_max > 0) m.pin();   // (a new run of prompts: where it may be rendered again from)
+        if (!P.no_ckpt) {
+            m.checkpoint(0);
+            m.mark(false);   // preserve prompt-end restore point (e.g. before <think> for stripped-reasoning turns)
+            if (!P.continued) m.pin();
+        }
     };
     const auto prompt_in = [&](Req& r, bool geni, const std::string& tag, const std::function<bool()>& stop_now,
                                Prompt& P) -> bool {

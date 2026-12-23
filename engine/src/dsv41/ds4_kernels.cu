@@ -504,6 +504,39 @@ __global__ void __launch_bounds__(kThreads) gemv_f32_kernel(const float* __restr
     if (lane == 0) y[(size_t) t * ldy + row] = acc;
 }
 
+__global__ void __launch_bounds__(kThreads) gemv_bf16_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x,
+                                                             int n, int k, float* __restrict__ y, int ldy) {
+    const int row = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31, t = blockIdx.y;
+    if (row >= n) return;
+    const uint2* w = (const uint2*) (W + (size_t) row * k);
+    const float4* xv = (const float4*) (x + (size_t) t * k);
+    float acc = 0.0f;
+    for (int c = lane; c < k / 4; c += 32) {
+        const uint2 p = w[c];
+        const float4 b = xv[c];
+        acc = fmaf(__uint_as_float((p.x & 0xffffu) << 16), b.x, acc);
+        acc = fmaf(__uint_as_float(p.x & 0xffff0000u), b.y, acc);
+        acc = fmaf(__uint_as_float((p.y & 0xffffu) << 16), b.z, acc);
+        acc = fmaf(__uint_as_float(p.y & 0xffff0000u), b.w, acc);
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[(size_t) t * ldy + row] = acc;
+}
+
+__global__ void __launch_bounds__(kThreads) bf16_to_f32_kernel(const uint16_t* __restrict__ src, float* __restrict__ dst,
+                                                               size_t n4) {
+    const size_t i = (size_t) blockIdx.x * kThreads + threadIdx.x;
+    if (i >= n4) return;
+    const uint2 p = ((const uint2*) src)[i];
+    float4 out;
+    out.x = __uint_as_float((p.x & 0xffffu) << 16);
+    out.y = __uint_as_float(p.x & 0xffff0000u);
+    out.z = __uint_as_float((p.y & 0xffffu) << 16);
+    out.w = __uint_as_float(p.y & 0xffff0000u);
+    ((float4*) dst)[i] = out;
+}
+
 // ---------------------------------------------------------------- the router
 // A pick that never came out: every score left is NaN (the gate's input went non-finite), so nothing beat -FLT_MAX and the
 // index is still the 0x7fffffff it started as - and the next line read sc[0x7fffffff] (shared memory), then vram[0x7fffffff] /
@@ -2660,6 +2693,13 @@ void gemv_f32(const float* W, const float* x, int n, int k, int T, float* y, int
 #endif
     if (T > 0) strata_ds4_launch(gemv_f32_kernel, dim3(cdiv(n, kThreads / 32), T), kThreads, 0, s, W, x, n, k, y, ldy);
 }
+void gemv_bf16(const uint16_t* W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s) {
+    if (T > 0) strata_ds4_launch(gemv_bf16_kernel, dim3(cdiv(n, kThreads / 32), T), kThreads, 0, s, W, x, n, k, y, ldy);
+}
+void bf16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s) {
+    const size_t n4 = n / 4;
+    if (n4 > 0) strata_ds4_launch(bf16_to_f32_kernel, (unsigned) ((n4 + kThreads - 1) / kThreads), kThreads, 0, s, src, dst, n4);
+}
 
 void route(const float* logits, const float* bias, int n, int k, int T, float route_scale, int* idx, float* w,
            cudaStream_t s, const float* bias_vl, const VlBits* vl) {
@@ -3031,6 +3071,134 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
 
 namespace {
 
+constexpr int kLoRaMaxR = 8;
+constexpr int kLoRaBlk = 64;
+
+__global__ void __launch_bounds__(kLoRaBlk) lora_a_part_kernel(
+    const float* __restrict__ x, const float* __restrict__ A,
+    float* __restrict__ part, int K, int R) {
+    const int g = blockIdx.x;
+    const int t = blockIdx.y;
+    const int G = gridDim.x;
+    const int tid = threadIdx.x;
+    const int K4 = K >> 2;
+    const float4* x4 = (const float4*) (x + (size_t) t * K);
+    float acc[kLoRaMaxR];
+#pragma unroll
+    for (int r = 0; r < kLoRaMaxR; ++r) acc[r] = 0.0f;
+    for (int i = g * kLoRaBlk + tid; i < K4; i += G * kLoRaBlk) {
+        const float4 xv = x4[i];
+#pragma unroll
+        for (int r = 0; r < kLoRaMaxR; ++r) {
+            if (r < R) {
+                const float4 av = ((const float4*) (A + (size_t) r * K))[i];
+                acc[r] = fmaf(xv.x, av.x, acc[r]);
+                acc[r] = fmaf(xv.y, av.y, acc[r]);
+                acc[r] = fmaf(xv.z, av.z, acc[r]);
+                acc[r] = fmaf(xv.w, av.w, acc[r]);
+            }
+        }
+    }
+    __shared__ float wsum[kLoRaMaxR][2];
+    const int lane = tid & 31, warp = tid >> 5;
+    for (int r = 0; r < R; ++r) {
+        const float v = warp_sum(acc[r]);
+        if (lane == 0) wsum[r][warp] = v;
+    }
+    __syncthreads();
+    if (tid < R) {
+        part[((size_t) t * R + tid) * G + g] = wsum[tid][0] + wsum[tid][1];
+    }
+}
+
+__global__ void __launch_bounds__(kLoRaBlk) lora_b_add_kernel(
+    float* __restrict__ y, const float* __restrict__ B_T,
+    const float* __restrict__ part, int D, int R, int G, float scale) {
+    const int idx = blockIdx.x * kLoRaBlk + threadIdx.x;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+    __shared__ float h_sh[kLoRaMaxR];
+    if (tid < 32) {
+        for (int r = 0; r < R; ++r) {
+            float v = (tid < G) ? part[((size_t) t * R + r) * G + tid] : 0.0f;
+            v = warp_sum(v);
+            if (tid == 0) h_sh[r] = v * scale;
+        }
+    }
+    __syncthreads();
+    const int D4 = D >> 2;
+    if (idx < D4) {
+        float4* y4 = (float4*) (y + (size_t) t * D);
+        float4 yv = y4[idx];
+#pragma unroll
+        for (int r = 0; r < kLoRaMaxR; ++r) {
+            if (r < R) {
+                const float4 bv = ((const float4*) (B_T + (size_t) r * D))[idx];
+                const float hr = h_sh[r];
+                yv.x = fmaf(hr, bv.x, yv.x);
+                yv.y = fmaf(hr, bv.y, yv.y);
+                yv.z = fmaf(hr, bv.z, yv.z);
+                yv.w = fmaf(hr, bv.w, yv.w);
+            }
+        }
+        y4[idx] = yv;
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) lora_add_vec4_kernel(
+    float* __restrict__ y, const float* __restrict__ x,
+    const float* __restrict__ A, const float* __restrict__ B_T,
+    int K, int D, int R, float scale) {
+    constexpr int kTileR = 8;
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int K4 = K >> 2, D4 = D >> 2;
+    const float4* x4 = (const float4*) (x + (size_t) t * K);
+    float4* y4 = (float4*) (y + (size_t) t * D);
+    __shared__ float h_sh[kTileR];
+
+    for (int k0 = 0; k0 < R; k0 += kTileR) {
+        const int nr = (k0 + kTileR <= R) ? kTileR : (R - k0);
+        float acc[kTileR];
+#pragma unroll
+        for (int r = 0; r < kTileR; ++r) acc[r] = 0.0f;
+        for (int j = tid; j < K4; j += blockDim.x) {
+            const float4 xv = x4[j];
+#pragma unroll
+            for (int r = 0; r < kTileR; ++r) {
+                if (r < nr) {
+                    const float4 av = ((const float4*) (A + (size_t) (k0 + r) * K))[j];
+                    acc[r] = fmaf(xv.x, av.x, acc[r]);
+                    acc[r] = fmaf(xv.y, av.y, acc[r]);
+                    acc[r] = fmaf(xv.z, av.z, acc[r]);
+                    acc[r] = fmaf(xv.w, av.w, acc[r]);
+                }
+            }
+        }
+        for (int r = 0; r < nr; ++r) {
+            const float tot = block_sum(acc[r]);
+            if (tid == 0) h_sh[r] = tot * scale;
+        }
+        __syncthreads();
+        for (int i = tid; i < D4; i += blockDim.x) {
+            float4 yv = y4[i];
+#pragma unroll
+            for (int r = 0; r < kTileR; ++r) {
+                if (r < nr) {
+                    const float4 bv = ((const float4*) (B_T + (size_t) (k0 + r) * D))[i];
+                    const float hr = h_sh[r];
+                    yv.x = fmaf(hr, bv.x, yv.x);
+                    yv.y = fmaf(hr, bv.y, yv.y);
+                    yv.z = fmaf(hr, bv.z, yv.z);
+                    yv.w = fmaf(hr, bv.w, yv.w);
+                }
+            }
+            y4[i] = yv;
+        }
+        if (k0 + kTileR < R) __syncthreads();
+    }
+}
+
 __global__ void lora_add_kernel(float* __restrict__ y, const float* __restrict__ x,
                                 const float* __restrict__ A, const float* __restrict__ B_T,
                                 int K, int D, int R, float scale) {
@@ -3107,8 +3275,22 @@ __global__ void dir_project_kernel(float* __restrict__ y, const float* __restric
 }  // namespace
 
 void lora_add(float* y, const float* x, const float* A, const float* B_T,
-              int T, int K, int D, int R, float scale, cudaStream_t s) {
+              int T, int K, int D, int R, float scale, cudaStream_t s,
+              float* scratch) {
     if (T <= 0 || K <= 0 || D <= 0 || R <= 0 || scale == 0.0f) return;
+    const bool aligned4 = ((K & 3) == 0) && ((D & 3) == 0) &&
+                          ((((uintptr_t) y | (uintptr_t) x | (uintptr_t) A | (uintptr_t) B_T) & 15u) == 0);
+    static const bool force_1blk = std::getenv("DS4_LORA_1BLK") != nullptr && std::atoi(std::getenv("DS4_LORA_1BLK")) != 0;
+    if (!force_1blk && aligned4 && scratch != nullptr && T <= 16 && R <= kLoRaMaxR) {
+        const int G = std::max(1, std::min(32, cdiv(K >> 2, kLoRaBlk)));
+        strata_ds4_launch(lora_a_part_kernel, dim3((unsigned) G, (unsigned) T), kLoRaBlk, 0, s, x, A, scratch, K, R);
+        strata_ds4_launch(lora_b_add_kernel, dim3((unsigned) cdiv(D >> 2, kLoRaBlk), (unsigned) T), kLoRaBlk, 0, s, y, B_T, scratch, D, R, G, scale);
+        return;
+    }
+    if (aligned4) {
+        strata_ds4_launch(lora_add_vec4_kernel, T, kThreads, 0, s, y, x, A, B_T, K, D, R, scale);
+        return;
+    }
     strata_ds4_launch(lora_add_kernel, T, kThreads, 0, s, y, x, A, B_T, K, D, R, scale);
 }
 

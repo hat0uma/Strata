@@ -31,6 +31,7 @@
 #include <timeapi.h>   // (timeBeginPeriod: windows.h with WIN32_LEAN_AND_MEAN does not bring it; winmm.lib below)
 #if defined(_MSC_VER)
 #pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "advapi32.lib")
 #endif
 #include "strata/platform/commit.hpp"
 #else
@@ -921,7 +922,29 @@ inline uint64_t huge_free_bytes() {
 /// or the kernel cannot.  (Unlike THP, a pin of this memory keeps 2 MB pages: a DMA from it does not need 4 KB
 /// translations, which is what DS4_COPY_PIN's registered arena wanted.)
 inline void* huge_alloc(size_t bytes, size_t* got = nullptr) {
-#if defined(_WIN32) || defined(__APPLE__)   // (macOS has no MAP_HUGETLB)
+#if defined(_WIN32)
+    static const size_t lp = []() -> size_t {
+        HANDLE tok = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return 0;
+        LUID luid{};
+        bool ok = LookupPrivilegeValueA(nullptr, "SeLockMemoryPrivilege", &luid) != 0;
+        if (ok) {
+            TOKEN_PRIVILEGES tp{};
+            tp.PrivilegeCount = 1;
+            tp.Privileges[0].Luid = luid;
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            AdjustTokenPrivileges(tok, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+            ok = (GetLastError() == ERROR_SUCCESS);
+        }
+        CloseHandle(tok);
+        return ok ? GetLargePageMinimum() : 0;
+    }();
+    if (lp == 0) return nullptr;
+    const size_t hb = (bytes + lp - 1) / lp * lp;
+    void* m = VirtualAlloc(nullptr, hb, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
+    if (m != nullptr && got != nullptr) *got = hb;
+    return m;
+#elif defined(__APPLE__)   // (macOS has no MAP_HUGETLB)
     (void) bytes, (void) got;
     return nullptr;
 #else

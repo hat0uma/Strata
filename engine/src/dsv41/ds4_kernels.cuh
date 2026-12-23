@@ -95,6 +95,10 @@ void gemv_f16_rows(const uint16_t* W, const float* x, size_t ldx, int n, int k, 
 /// inference computes them (linear(x.float(), weight.float())) - a warp a row, the same summing order for any T, so
 /// the token, window and chunk paths get the same bits.
 void gemv_f32(const float* W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s);
+/// Exact F32 router GEMV from native BF16 weights W [n][k] (k % 128 == 0): bit-identical to upcasting BF16 -> F32.
+void gemv_bf16(const uint16_t* W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s);
+/// Exact BF16 -> F32 vector conversion (n values, n % 4 == 0).
+void bf16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s);
 
 /// The router, row t: scores = sqrt(softplus(logits[t])) (n experts, rows 1024 apart), the top `k` of scores + bias;
 /// weights from the unbiased scores, normalized to sum 1 (+1e-20) and times route_scale -> idx[t][i], w[t][i] (rows
@@ -301,8 +305,10 @@ void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s)
 
 /// Dense-writer LoRA: y[t, i] += scale * sum_{k=0..R-1} (dot(A[k, :], x[t, :]) * B_T[k, i]).
 /// A: F32 [R, K] row-major, B_T: F32 [R, D] row-major, x: F32 [T, K], y: F32 [T, D] (in-place add).
+/// Optional `scratch` (>= 16 * 8 * 32 floats on device) enables deterministic multi-block float4 decode path.
 void lora_add(float* y, const float* x, const float* A, const float* B_T,
-              int T, int K, int D, int R, float scale, cudaStream_t s);
+              int T, int K, int D, int R, float scale, cudaStream_t s,
+              float* scratch = nullptr);
 
 /// Direct output-projection adapter (ninfer.direction):
 /// For each token t, using the original y[t, :]:
